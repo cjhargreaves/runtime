@@ -814,6 +814,103 @@ def reap_engine_workers(pids: set[int] | None, timeout_s: float = 30.0) -> list[
     return forced
 
 
+def _nvml_memory_infos(kwargs: dict[str, Any]) -> list[Any]:
+    """NVML memory info for each GPU an engine built from ``kwargs`` would use.
+
+    Through NVML, which needs no CUDA context: the parent stays CUDA-free so
+    vLLM can fork its workers. Empty where NVML is unavailable (ROCm, no
+    driver) or the devices cannot be mapped, which leaves the decision to the
+    build itself.
+    """
+    try:
+        import pynvml
+    except ImportError:
+        return []
+    n = (int(kwargs.get("tensor_parallel_size", 1))
+         * int(kwargs.get("pipeline_parallel_size", 1)))
+    try:
+        pynvml.nvmlInit()
+    except Exception:
+        return []
+    try:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        devices = ([int(d) for d in visible.split(",") if d.strip()] if visible
+                   else list(range(pynvml.nvmlDeviceGetCount())))
+        return [pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByIndex(idx))
+                for idx in devices[:n]]
+    except Exception:  # noqa: BLE001 - a UUID in CUDA_VISIBLE_DEVICES, a driver error
+        return []
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            pass
+
+
+def _host_headroom_bytes(proc: str = "/proc", cgroup: str = "/sys/fs/cgroup") -> int | None:
+    """Host memory this process can still take: the tightest of the node's
+    available memory and what is left under each cgroup limit above it.
+
+    The cgroup limit is the one that bites. Slurm gives a job
+    ``DefMemPerCPU x cpus`` unless it asks otherwise, which is 1.6 TiB of a
+    2.8 TiB node here, and the OOM killer enforces it. Memory held as shared
+    memory (what a sleeping engine's weights become) counts against it and is
+    not reclaimable; page cache is, so it is added back. ``None`` where neither
+    can be read.
+
+    Both cgroup v2 (``0::<path>``) and v1 (a ``memory`` controller line, mounted
+    at ``<cgroup>/memory``) are read; a v1 host lists no ``0::`` line, and
+    skipping it would leave only ``MemAvailable``, above the job's limit.
+    """
+    found: list[int] = []
+    try:
+        with open(f"{proc}/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    found.append(int(line.split()[1]) * 1024)
+                    break
+    except (OSError, ValueError):
+        pass
+    # (hierarchy root, path under it, limit file, usage file, reclaimable stat key)
+    hierarchies: list[tuple[Path, str, str, str, str]] = []
+    try:
+        with open(f"{proc}/self/cgroup") as f:
+            for line in f:
+                hid, controllers, rel = line.strip().split(":", 2)
+                if hid == "0" and controllers == "":
+                    hierarchies.append((Path(cgroup), rel, "memory.max", "memory.current",
+                                        "inactive_file"))
+                elif "memory" in controllers.split(","):
+                    # v1 usage is hierarchical, so the hierarchical page-cache count
+                    # is the one to add back.
+                    hierarchies.append((Path(cgroup) / "memory", rel, "memory.limit_in_bytes",
+                                        "memory.usage_in_bytes", "total_inactive_file"))
+    except (OSError, ValueError):
+        pass
+    for root, rel, limit_file, usage_file, reclaim_key in hierarchies:
+        # The limit may sit on a parent (a Slurm job's cgroup above the step's),
+        # so every level up to the root counts, each against its own usage.
+        d = root / rel.lstrip("/")
+        while True:
+            try:
+                limit = (d / limit_file).read_text().strip()
+                # v2 writes "max" for no limit; v1 writes a page-rounded 2**63.
+                if limit != "max" and int(limit) < 1 << 60:
+                    used = int((d / usage_file).read_text())
+                    reclaimable = 0
+                    for line in (d / "memory.stat").read_text().splitlines():
+                        key, _, value = line.partition(" ")
+                        if key == reclaim_key:
+                            reclaimable = int(value)
+                    found.append(int(limit) - used + reclaimable)
+            except (OSError, ValueError):
+                pass
+            if d == root or root not in d.parents:
+                break
+            d = d.parent
+    return min(found) if found else None
+
+
 @register("vllm-decode")
 def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     """Launch a vLLM decode job inside the tracer capture window.
@@ -845,6 +942,8 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
                               kills it and the candidate fails (default 3600; 0 off)
         GITM_DECODE_TIMEOUT_S seconds a decode may take before the watchdog kills
                               the engine (default 1800; 0 off)
+        GITM_SLEEP_TIMEOUT_S  seconds a sleep_swap sleep or wake-up may take before
+                              the watchdog kills the engine (default 900; 0 off)
         GITM_SHUTDOWN_TIMEOUT_S  seconds an engine shutdown waits for its
                               EngineCore/TP worker processes to exit before
                               killing the stragglers (default 30)
@@ -937,6 +1036,12 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     # Inherited by restart candidates (kwargs = dict(_base_kwargs)) for a fair A/B.
     if os.environ.get("GITM_VLLM_ENFORCE_EAGER") == "1":
         _base_kwargs["enforce_eager"] = True
+    # GITM_RESTART_MODE=sleep_swap puts the baseline to sleep while a candidate
+    # is measured, and any engine the A/B builds may later be the one that
+    # sleeps, so all of them get sleep mode. Inherited like the rest, so both
+    # sides of every A/B are built the same way.
+    if os.environ.get("GITM_RESTART_MODE") == "sleep_swap":
+        _base_kwargs["enable_sleep_mode"] = True
 
     # --- MoE / long-context / structural build knobs -------------------------
     # Extra ``LLM()`` kwargs so mixture-of-experts, long-context models (e.g.
@@ -1098,6 +1203,12 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         # their workers share a name, so ownership is the only thing that keeps
         # a candidate's teardown from taking the baseline's workers with it.
         before = engine_worker_pids()
+        # A traced engine is never the one sleep_swap puts to sleep (the A/B runs
+        # on untraced builds), and sleep mode's allocator has not been run under
+        # the collector, so it is built without it. gitm_llm_kwargs keeps the
+        # flag, so an untraced rebuild from this engine still gets it.
+        build_kwargs = ({k: v for k, v in kwargs.items() if k != "enable_sleep_mode"}
+                        if traced else kwargs)
         # A traced engine also names the layer and op each kernel ran in. By
         # kernel name alone, cuBLAS/hipBLASLt GEMMs and MLA attention map to no
         # op: the first Kimi K2.5 run left 7.4M of 10.4M launches unmodelled and
@@ -1122,7 +1233,8 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         nvtx_default = "0" if injection.active_vendor() == "amd" else "1"
         nvtx = (traced and tracing
                 and os.environ.get("GITM_VLLM_NVTX", nvtx_default) != "0")
-        build_kwargs = {**kwargs, "enable_layerwise_nvtx_tracing": True} if nvtx else kwargs
+        if nvtx:
+            build_kwargs = {**build_kwargs, "enable_layerwise_nvtx_tracing": True}
         runner = ({"VLLM_USE_V2_MODEL_RUNNER": "0"}
                   if nvtx and "VLLM_USE_V2_MODEL_RUNNER" not in os.environ else {})
         with (injection.nvtx_env() if nvtx else contextlib.nullcontext() if traced
@@ -1288,6 +1400,55 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         engine.gitm_llm_kwargs = kwargs
         return engine
 
+    def _free_gpu_fraction(engine: Any,
+                           knob_values: dict[str, Any] | None = None) -> float | None:
+        """The smallest free fraction of device memory across the GPUs an engine
+        built from ``engine``'s kwargs with ``knob_values`` applied would use.
+
+        Through NVML, which needs no CUDA context: the parent stays CUDA-free so
+        vLLM can fork its workers. ``None`` where NVML is unavailable (ROCm, no
+        driver) or the devices cannot be mapped, which leaves the decision to
+        the build itself.
+        """
+        kwargs = dict(getattr(engine, "gitm_llm_kwargs", None) or {})
+        if knob_values:
+            try:
+                kwargs.update(engine_kwargs(knob_values, kwargs))
+            except Exception:  # noqa: BLE001 - the build will report a bad value itself
+                return None
+        infos = _nvml_memory_infos(kwargs)
+        if not infos:
+            return None
+        return min(i.free / i.total for i in infos)
+
+    def _sleep_host_room(engine: Any) -> tuple[int, int] | None:
+        """``(headroom, bytes_per_engine)`` for keeping engines asleep, or ``None``.
+
+        ``headroom`` is the host memory this job can still use (see
+        :func:`_host_headroom_bytes`). ``bytes_per_engine`` is what an engine
+        like this one would put in host memory when it sleeps: the device
+        memory in use on its GPUs now, an upper bound, since the KV cache is
+        dropped rather than copied (about 20% over on Kimi K2.6, measured).
+        ``None`` where either cannot be read.
+        """
+        headroom = _host_headroom_bytes()
+        infos = _nvml_memory_infos(dict(getattr(engine, "gitm_llm_kwargs", None) or {}))
+        if headroom is None or not infos:
+            return None
+        return headroom, sum(i.used for i in infos)
+
+    def _sleep_engine(engine: Any) -> None:
+        _with_watchdog(
+            lambda: engine.sleep(level=1), what="engine sleep",
+            timeout_s=_timeout_s("GITM_SLEEP_TIMEOUT_S", 900.0),
+            pids=lambda: set(getattr(engine, "gitm_worker_pids", ()) or ()))
+
+    def _wake_engine(engine: Any) -> None:
+        _with_watchdog(
+            engine.wake_up, what="engine wake-up",
+            timeout_s=_timeout_s("GITM_SLEEP_TIMEOUT_S", 900.0),
+            pids=lambda: set(getattr(engine, "gitm_worker_pids", ()) or ()))
+
     # Expose the live engine + its A/B hooks so the loop can (a) sample scheduler
     # stats and (b) run the Phase-4 decode-throughput A/B on it. ``run.engine`` is
     # picked up as ``cfg.engine``; the loop reads ``gitm_throughput_fn`` /
@@ -1299,6 +1460,10 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     run.engine = llm
     run.workload_id = "vllm-decode"
     hooks.update(
+        gitm_free_gpu_fraction_fn=_free_gpu_fraction,
+        gitm_sleep_host_room_fn=_sleep_host_room,
+        gitm_sleep_fn=_sleep_engine,
+        gitm_wake_fn=_wake_engine,
         gitm_throughput_fn=_throughput,
         gitm_restart_fn=_restart,
         gitm_baseline_restart_fn=_baseline_restart,
