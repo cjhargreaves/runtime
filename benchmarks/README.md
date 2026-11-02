@@ -105,7 +105,7 @@ Every result regenerates from a single command per track. The HFT A/B, on a data
 
 ```sh
 python -m gitm.benchmarks.hft.generate --events 1_000_000_000 --seed 42 --out ./hft_1b_seed42
-gitm run --workload hft --optimize --seed 42 --stage ./hft_1b_seed42 --max-events 400_000_000
+gitm-run-workload --workload hft --optimize --seed 42 --stage ./hft_1b_seed42 --max-events 400_000_000
 ```
 
 The KITTI batch sweep:
