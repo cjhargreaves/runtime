@@ -207,6 +207,8 @@ Only one engine is ever on the GPU. Parallel mode, where both are resident, is u
    - the factor is the exact noise of that mean, since neighbouring rounds share a build (two rounds give 0.87, not 1/√2);
    - the minimum effect is `GITM_MIN_EFFECT`, 1% by default;
    - until the first A/A sample exists, the threshold is 2%.
+
+   [`noise-floor.md`](noise-floor.md) works through the arithmetic with a real H200 run.
 4. **Autoresearch candidates always get at least 2 rounds:** it tries many guesses, so a lucky single A/B is likelier there.
 **Rebuild or re-measure?** Two builds of the same configuration don't decode at exactly the same speed (memory layout, auto-tuned kernels, graph capture). `--validation` rebuilds between rounds, so a lucky or unlucky build can't carry a decision: the stronger test, one build per extra round. `--reps` decodes several times on the engine already up: no build cost, and steadier against run-to-run noise, but it repeats whatever luck that build had. Use `--validation` for results, and `--reps` (with `--validation 1`) for quick exploration where builds are expensive. Both are recorded in the summary and `noise_floor.json`.
 
