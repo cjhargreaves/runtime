@@ -2031,7 +2031,7 @@ def test_v41_flash_footprint_gap_is_the_engram_tables():
 def test_v41_flash_kv_rate_overcounts_the_shared_cache():
     """Only layers 2, 8, 14 and 20 own a compressed cache; the rest read it.
 
-    kv_bytes_per_token charges every compressed layer its own, 22,276.5 B per
+    kv_bytes_per_token charges every compressed layer its own, 22,272 B per
     token against 1,600 B for the four real sources at fp8. Pinned as an upper
     bound, so the day cross-layer sharing is modelled this test is the one that
     has to change.

@@ -252,7 +252,7 @@ Attention shapes, per token per layer [HDR]:
 | layer 14, shard 00017 | 7,405,694,680 B from [HDR] shapes | shard extent 7,405,694,680 B | **0, byte for byte** |
 | whole checkpoint | **510,286,023,000 B** from the ledger below | total_size 510,286,023,000 B | **0, zero residual** |
 | tensor count | 96,085 | 96,085 | **0** |
-| planner `model_weight_bytes` | 316,399,407,824 B | 510,286,023,000 B | **−38.0 %** — see §7 |
+| planner `model_weight_bytes` | 319,240,693,712 B | 510,286,023,000 B | **−37.4 %** — see §7 |
 
 The tensor count closes as follows:
 
@@ -331,7 +331,7 @@ fixed per sequence:
 as trained (fp4 compressed + e4m3/16, fp4 index keys + e8m0/32, lines 760, 546):
   3 × (288 + 68) / 2  +  (288 + 68)                                  =   890 B/token
 
-the planner (kv_bytes_per_token on this entry):                      22,276.53 B/token
+the planner (kv_bytes_per_token on this entry):                         22,272 B/token
   every ratio-2 and ratio-1 layer charged its own cache and index key,
   at 576-wide entries (C17)                                           — 13.9× the code
 ```
@@ -340,7 +340,7 @@ the planner (kv_bytes_per_token on this entry):                      22,276.53 B
 | --- | ---: | ---: | ---: |
 | 8,192 | 15,949,824 B = 0.016 GB | 0.007 GB | 0.18 GB |
 | 131,072 | **212,557,824 B = 0.21 GB** | 0.12 GB | 2.92 GB |
-| 1,048,576 | **1,680,564,224 B = 1.68 GB** | 0.93 GB | **23.36 GB** |
+| 1,048,576 | **1,680,564,224 B = 1.68 GB** | 0.93 GB | **23.35 GB** |
 
 **Replicated, not sharded.** With one KV head, every TP rank holds and reads the whole cache. Under DEP (DP attention), each GPU holds only its own sequences.
 
@@ -859,12 +859,12 @@ Read against this branch. §7.0 is what the planner already gets right. §7.1 is
 | # | What needs representing | Why the abstraction broke | Effect on this entry | Shipped? |
 |---|---|---|---|---|
 | **G1** | **Engram tables** on layers 1 and 14, their per-token lookups, CPU offload | no field for a hashed embedding inside the stack (lines 296–365) | footprint **−203.07 GB**. No D0 node, no H2D, no offload option (**C13**) | no |
-| **G2** | **Cross-layer KV and indexer sharing** | `kv_bytes_per_token` and the graph give every compressed layer its own cache, compressor and indexer. The code has 4 sources and 8 indexers (lines 80–84, 500, 654–679, 725–737) | KV **22,276.5 against 1,600 B/token, 13.9×**. 38 `attn_kv_compress` and 38 `attn_index_*` nodes against 4 and 8 (**C14**) | no |
+| **G2** | **Cross-layer KV and indexer sharing** | `kv_bytes_per_token` and the graph give every compressed layer its own cache, compressor and indexer. The code has 4 sources and 8 indexers (lines 80–84, 500, 654–679, 725–737) | KV **22,272 against 1,600 B/token, 13.9×**. 38 `attn_kv_compress` and 38 `attn_index_*` nodes against 4 and 8 (**C14**) | no |
 | **G3** | **Two-level candidate selection** | layer 20 picks 2048 blocks of 8. 24–36 score inside them (lines 569–575, 583–610) | not expressible | no |
 | **G4** | **DSpark expert count and taps** | draft blocks have 128 experts top-3 (lines 142–149). `dspark_target_layer_ids` are taps, not low-rank updates (line 1265) | +14.44 GB footprint (**C15**). The entry sets `dspark_layer_ids: []` rather than price a phantom op (**C16**) | no |
 | **G5** | **Draft blocks emitted at D = 0, and no draft chain at D > 0** | the graph loops `n_layers + num_nextn_predict_layers` every step. `--spec-tokens` only multiplies rows | 43 `moe_routed` at D = 0, +7.5 % on the step. 631 nodes at D = 5 | no |
 | **G6** | **Vision tower and `bias_vl`** | no encoder in the sparse_moe family | −0.97 GB. No ViT nodes | no |
-| **G7** | **Output projection and head_dim** | `o_lora_rank` split across groups (moe_graph.py:185–186, 409–410). `q_head_dim`, `kv_latent_dim` add RoPE to `head_dim` (roofline.py:455, 460) | wo_a, wo_b **8× low** (**C18**). q_b, kv_a, KV entries **12.5 % high** (**C17**) | no |
+| **G7** | **Output projection and head_dim** | `o_lora_rank` was read as a total, not per group; fixed in #211 (ENG-126), which prices wo_a and wo_b per group in `model_weight_bytes` and `attn_out_proj`. `q_head_dim`, `kv_latent_dim` add RoPE to `head_dim` (roofline.py:455, 460) | wo_a, wo_b were **8× low** (**C18**), +2.84 GB on the footprint since #211. q_b, kv_a, KV entries **12.5 % high** (**C17**) | C18 yes (#211); C17 no |
 | **G8** | **Per-op precision** | one `expert_dtype`, one `weight_dtype`. GLM's `op_dtype_overrides` does not exist on `SparseMoEModelSpec` | shared expert at fp4, not fp8 (**C19**). Router, embedding, lm_head at fp8, not bf16 (**C20**) | no |
 | **G9** | **Indexer weight shape** | footprint uses h × 32 × 128 on 43 blocks (moe_graph.py:184) | header wq_b is [4096, 1280], on 8 layers (**C21**) | no |
 | **G10** | **fp8 block-32 e8m0 scales** | `"fp8": 1 + 4/(128·128)` (roofline.py:33) | scale term 4× low, 0.1 % of fp8 bytes (**C22**) | no |
@@ -879,21 +879,21 @@ Read against this branch. §7.0 is what the planner already gets right. §7.1 is
 |---|---:|---:|---:|
 | routed experts | 310.44 GB | 296.00 GB | +14.44 |
 | shared expert | 0.81 | 1.52 | −0.71 |
-| attention linears | 2.84 | 5.45 | −2.61 |
+| attention linears | 5.69 | 5.45 | +0.24 |
 | indexers | 0.90 | 0.05 | +0.86 |
 | router | 0.08 | 0.16 | −0.08 |
 | embedding + lm_head | 1.32 | 2.65 | −1.32 |
 | engram | 0 | 203.07 | −203.07 |
 | compressors, mHC, DSpark extras, norms | 0 | 0.42 | −0.42 |
 | vision | 0 | 0.97 | −0.97 |
-| **total** | **316.40** | **510.29** | **−193.89** |
+| **total** | **319.24** | **510.29** | **−191.05** |
 
 Planner arithmetic:
 
 - experts: 43 × 384 × 18,800,640 = 310,436,167,680
 - shared: 43 × 18,800,640 = 808,427,520
-- fp8-rate terms: 5,153,554,432 × (1 + 1/4096) = 5,154,812,624
-- total **316,399,407,824**, as the loader returns
+- fp8-rate terms: 7,994,146,816 × (1 + 1/4096) = 7,996,098,512
+- total **319,240,693,712**, as the loader returns
 
 **Not modelled anywhere in this note or the planner:**
 
@@ -906,9 +906,9 @@ Planner arithmetic:
 
 **G2 is the dangerous one, not G1.**
 
-The engram gap is large, but it fails loudly. A 316 GB prediction for a 510 GB checkpoint is caught by anyone who reads the index.
+The engram gap is large, but it fails loudly. A 319 GB prediction for a 510 GB checkpoint is caught by anyone who reads the index.
 
-The KV-sharing gap fails quietly, in the direction that sizes deployments. 22 KB per token puts 1M context at **23.36 GB per sequence** against 1.68. So a concurrency plan built on the planner would cap an H200 TP4 instance at 2 sequences at 1M instead of 28. It would never show an error, because every per-layer number it sums is locally plausible.
+The KV-sharing gap fails quietly, in the direction that sizes deployments. 22 KB per token puts 1M context at **23.35 GB per sequence** against 1.68. So a concurrency plan built on the planner would cap an H200 TP4 instance at 2 sequences at 1M instead of 28. It would never show an error, because every per-layer number it sums is locally plausible.
 
 A fix needs `kv_source_layer_ids` and `index_source_layer_ids` on the spec, read verbatim like GLM's `indexer_types`, not inferred from where the ratio changes. Layers 2, 8 and 14 all have ratio 2, and no ratio rule finds three sources inside one run.
 
@@ -968,7 +968,7 @@ Every gap in §7.1 is left open and stated, because each needs a spec field or a
 
 ## 9. How to run it
 
-**Predict-only — free, no GPU.** The commands are at the top of this note. They answer whether the step is launch-bound at your batch (no, 86 of 631 nodes at B = 32). They do **not** answer whether it fits, because the planner's footprint is 38 % low (G1) and its KV 13.9× high (G2). Use §1's hand ledger for fit.
+**Predict-only — free, no GPU.** The commands are at the top of this note. They answer whether the step is launch-bound at your batch (no, 86 of 631 nodes at B = 32). They do **not** answer whether it fits, because the planner's footprint is 37 % low (G1) and its KV 13.9× high (G2). Use §1's hand ledger for fit.
 
 **Serve and capture.**
 
@@ -1009,7 +1009,7 @@ cd /Users/cjh/Work/GitM/runtime && .venv/bin/python -m pytest tests/test_moe_gra
 cd /Users/cjh/Work/GitM/runtime && .venv/bin/python -c "from gitm.planner.model_catalogue import load_spec; from gitm.planner.moe_graph import model_weight_bytes, kv_bytes_per_token; s = load_spec('deepseek-v4.1-flash'); print(model_weight_bytes(s), kv_bytes_per_token(s), [s.attention_kind(i) for i in (0, 2, 20, 40)])"
 ```
 
-Expected: `316399407824.0`, `22276.53125`, `['swa', 'csa', 'csa', 'swa']`.
+Expected: `319240693712.0`, `22272.0`, `['swa', 'csa', 'csa', 'swa']`.
 
 ---
 

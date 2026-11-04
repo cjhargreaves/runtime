@@ -151,7 +151,7 @@ provenance:
     - Engram tables and their projections, 203.07 GB (39.8% of bytes). This is
       most of the -37.4% in model_weight_bytes.
     - Cross-layer KV and indexer sharing. kv_bytes_per_token charges every
-      ratio-1 and ratio-2 layer its own cache and index keys, 22,276.5 B per
+      ratio-1 and ratio-2 layer its own cache and index keys, 22,272 B per
       token, against 1,600 B for the four real sources at fp8 (13.9x).
     - Two-level candidate selection (source layer 20, 2048 blocks of 8) that
       layers 24, 28, 32 and 36 score inside.
