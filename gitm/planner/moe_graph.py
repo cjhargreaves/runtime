@@ -73,6 +73,7 @@ from gitm.planner.roofline import (
     ShardingConfig,
     SparseMoEModelSpec,
     distinct_experts,
+    kv_elem_bytes,
     roofline,
     weight_bytes,
 )
@@ -208,7 +209,7 @@ def kv_bytes_per_token(spec: SparseMoEModelSpec) -> float:
     rate. Counting them here would make footprint appear to grow ~4x faster than
     it does and would cap concurrency far below what the hardware allows.
     """
-    kw = weight_bytes(spec.kv_dtype)
+    kw = kv_elem_bytes(spec.kv_dtype)
     total = 0.0
     for layer in range(spec.n_layers):
         r = spec.compress_ratio(layer)
@@ -244,7 +245,7 @@ def kv_entry_bytes(spec: SparseMoEModelSpec) -> float:
     """
     rope = spec.qk_rope_head_dim * spec.num_kv_heads
     rest = spec.kv_latent_dim - rope
-    return rest * weight_bytes(spec.kv_dtype) + rope * weight_bytes("bf16")
+    return rest * kv_elem_bytes(spec.kv_dtype) + rope * weight_bytes("bf16")
 
 
 def _linear(rows: float, k: int, n: int, act_b: float, w_b: float) -> tuple[float, float]:

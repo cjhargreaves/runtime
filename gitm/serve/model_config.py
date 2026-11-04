@@ -163,12 +163,13 @@ def _kv_dtype_from_flag(value: str, act_dtype: str) -> str:
 
     ``auto`` means the cache follows the model dtype (usually bf16), so it is *not*
     fp8 — leaving the spec's hardcoded ``fp8`` in place there would overstate the
-    saving. The ``fp8_*`` variants all price identically here.
+    saving. The ``fp8_*`` variants all price identically here, except
+    ``fp8_per_token_head``: it keeps its own name so ``kv_elem_bytes`` refuses it.
     """
     v = value.lower()
     if v == "auto":
         return act_dtype
-    if v.startswith("fp8"):
+    if v.startswith("fp8") and not v.endswith("_per_token_head"):
         return "fp8"
     return v
 
