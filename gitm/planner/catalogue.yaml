@@ -1,0 +1,151 @@
+# Vendor GPU peak catalogue — not loaded by code yet.
+# Dense Tensor Core peaks (half of NVIDIA sparse marketing figures).
+# Floats as 9.89e+14 (PyYAML treats 989e12 as a string).
+# Units: FLOP/s, bytes/s, bytes. sources.<field> = datasheet citation.
+# GB200 compute here is the datasheet GPU column; context.py still uses B200's
+# 2250e12 until wire-up.
+
+skus:
+  - sku: A100
+    sku_variant: SXM4-80GB
+    peak_flops_fp16_per_s: 3.12e+14
+    peak_flops_fp8_per_s: null
+    peak_flops_fp4_per_s: null
+    peak_flops_fp32_per_s: 1.95e+13
+    hbm_bw_bytes_per_s: 2.039e+12
+    hbm_capacity_bytes: 8.0e+10
+    interconnect_bw_bytes_per_s: 6.0e+11
+    arch: ampere
+    sm_count: 108
+    l2_bytes: 41943040
+    sources:
+      peak_flops_fp16_per_s: "https://www.nvidia.com/en-us/data-center/a100/ — A100 80GB SXM dense BF16/FP16 312 TFLOPS (624* sparse)"
+      peak_flops_fp8_per_s: "n/a — Ampere has no FP8 tensor path"
+      peak_flops_fp4_per_s: "n/a — Ampere has no FP4 tensor path"
+      peak_flops_fp32_per_s: "https://www.nvidia.com/en-us/data-center/a100/ — FP32 19.5 TFLOPS (SXM)"
+      hbm_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/a100/ — HBM2e 2039 GB/s (SXM 80GB)"
+      hbm_capacity_bytes: "https://www.nvidia.com/en-us/data-center/a100/ — 80 GB HBM2e (SXM)"
+      interconnect_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/a100/ — NVLink 3 600 GB/s bidirectional per GPU"
+      arch: "NVIDIA Ampere GA100"
+      sm_count: "NVIDIA Ampere architecture whitepaper — 108 SMs (A100 SXM)"
+      l2_bytes: "NVIDIA Ampere architecture whitepaper — 40 MB L2 → 40 * 2^20 bytes"
+
+  - sku: H100
+    sku_variant: SXM
+    peak_flops_fp16_per_s: 9.89e+14
+    peak_flops_fp8_per_s: 1.979e+15
+    peak_flops_fp4_per_s: null
+    peak_flops_fp32_per_s: 6.7e+13
+    hbm_bw_bytes_per_s: 3.35e+12
+    hbm_capacity_bytes: 8.0e+10
+    interconnect_bw_bytes_per_s: 9.0e+11
+    arch: hopper
+    sm_count: 132
+    l2_bytes: 52428800
+    sources:
+      peak_flops_fp16_per_s: "https://www.nvidia.com/en-us/data-center/h100/ — H100 SXM BF16/FP16 1979* sparse → dense 989 TFLOPS"
+      peak_flops_fp8_per_s: "https://www.nvidia.com/en-us/data-center/h100/ — H100 SXM FP8 3958* sparse → dense 1979 TFLOPS"
+      peak_flops_fp4_per_s: "n/a — Hopper has no FP4 tensor path"
+      peak_flops_fp32_per_s: "https://www.nvidia.com/en-us/data-center/h100/ — FP32 67 TFLOPS (CUDA-core)"
+      hbm_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/h100/ — H100 SXM HBM3 3.35 TB/s"
+      hbm_capacity_bytes: "https://www.nvidia.com/en-us/data-center/h100/ — 80 GB HBM3 (SXM)"
+      interconnect_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/h100/ — NVLink 4 900 GB/s bidirectional per GPU"
+      arch: "NVIDIA Hopper GH100 (SXM)"
+      sm_count: "Hopper GH100 SXM — 132 SMs (NVIDIA Hopper architecture in-depth)"
+      l2_bytes: "Hopper architecture — 50 MB L2 → 50 * 2^20 bytes"
+
+  - sku: H200
+    sku_variant: SXM
+    peak_flops_fp16_per_s: 9.89e+14
+    peak_flops_fp8_per_s: 1.979e+15
+    peak_flops_fp4_per_s: null
+    peak_flops_fp32_per_s: 6.7e+13
+    hbm_bw_bytes_per_s: 4.8e+12
+    hbm_capacity_bytes: 1.41e+11
+    interconnect_bw_bytes_per_s: 9.0e+11
+    arch: hopper
+    sm_count: 132
+    l2_bytes: 52428800
+    sources:
+      peak_flops_fp16_per_s: "https://www.nvidia.com/en-us/data-center/h200/ — H200 SXM BF16/FP16 1979* sparse → dense 989 TFLOPS (same Hopper compute as H100 SXM)"
+      peak_flops_fp8_per_s: "https://www.nvidia.com/en-us/data-center/h200/ — H200 SXM FP8 3958* sparse → dense 1979 TFLOPS"
+      peak_flops_fp4_per_s: "n/a — Hopper has no FP4 tensor path"
+      peak_flops_fp32_per_s: "https://www.nvidia.com/en-us/data-center/h200/ — FP32 67 TFLOPS (CUDA-core)"
+      hbm_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/h200/ — H200 SXM HBM3e 4.8 TB/s"
+      hbm_capacity_bytes: "https://www.nvidia.com/en-us/data-center/h200/ — 141 GB HBM3e (SXM)"
+      interconnect_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/h200/ — NVLink 4 900 GB/s bidirectional per GPU"
+      arch: "NVIDIA Hopper GH100 (H200 SXM)"
+      sm_count: "Same GH100 SXM as H100 — 132 SMs"
+      l2_bytes: "Hopper architecture — 50 MB L2 → 50 * 2^20 bytes"
+
+  - sku: B200
+    sku_variant: SXM-HGX
+    peak_flops_fp16_per_s: 2.25e+15
+    peak_flops_fp8_per_s: 4.5e+15
+    peak_flops_fp4_per_s: 9.0e+15
+    peak_flops_fp32_per_s: 7.5e+13
+    hbm_bw_bytes_per_s: 7.7e+12
+    hbm_capacity_bytes: 1.8e+11
+    interconnect_bw_bytes_per_s: 1.8e+12
+    arch: blackwell
+    sm_count: 148
+    l2_bytes: 132120576
+    sources:
+      peak_flops_fp16_per_s: "NVIDIA Blackwell datasheet — HGX B200 FP16/BF16 4.5 PFLOPS sparse → dense 2.25 PFLOPS (footnote: dense = half sparse)"
+      peak_flops_fp8_per_s: "NVIDIA Blackwell datasheet — HGX B200 FP8 9 PFLOPS sparse → dense 4.5 PFLOPS"
+      peak_flops_fp4_per_s: "NVIDIA Blackwell datasheet — HGX B200 FP4 18 PFLOPS sparse → dense 9 PFLOPS"
+      peak_flops_fp32_per_s: "NVIDIA Blackwell datasheet — HGX B200 FP32 75 TFLOPS per GPU (CUDA-core)"
+      hbm_bw_bytes_per_s: "NVIDIA HGX B200 datasheet doc 3384703 (Dec 2024 p.7) — 7.7 TB/s per GPU; HGX RA also says \"up to 8 TB/s\"; catalogue keeps 7.7 to match context.py"
+      hbm_capacity_bytes: "https://docs.nvidia.com/enterprise-reference-architectures/hgx-ai-factory-h100-h200-b200/latest/components.html — 180 GB HBM3e per GPU"
+      interconnect_bw_bytes_per_s: "HGX RA / Blackwell datasheet — NVLink 5 1.8 TB/s bidirectional per GPU"
+      arch: "NVIDIA Blackwell GB100"
+      sm_count: "Blackwell B200 — 148 enabled SMs (74/die)"
+      l2_bytes: "Blackwell B200 — 126 MB L2 → 126 * 2^20 bytes"
+
+  - sku: GB200
+    sku_variant: per-GPU-in-NVL72
+    peak_flops_fp16_per_s: 2.5e+15
+    peak_flops_fp8_per_s: 5.0e+15
+    peak_flops_fp4_per_s: 1.0e+16
+    peak_flops_fp32_per_s: 8.0e+13
+    hbm_bw_bytes_per_s: 8.0e+12
+    hbm_capacity_bytes: 1.86e+11
+    interconnect_bw_bytes_per_s: 1.8e+12
+    arch: blackwell
+    sm_count: 148
+    l2_bytes: 132120576
+    sources:
+      peak_flops_fp16_per_s: "NVIDIA Blackwell datasheet — GB200 GPU column FP16/BF16 5 PFLOPS sparse → dense 2.5 PFLOPS (per GPU, not NVL72 total)"
+      peak_flops_fp8_per_s: "NVIDIA Blackwell datasheet — GB200 GPU column FP8 10 PFLOPS sparse → dense 5 PFLOPS"
+      peak_flops_fp4_per_s: "NVIDIA Blackwell datasheet — GB200 GPU column FP4 20 PFLOPS sparse → dense 10 PFLOPS"
+      peak_flops_fp32_per_s: "NVIDIA Blackwell datasheet — GB200 GPU column FP32 80 TFLOPS"
+      hbm_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/gb200-nvl72/ + Blackwell datasheet — 8 TB/s HBM3e per GPU"
+      hbm_capacity_bytes: "https://www.nvidia.com/en-us/data-center/gb200-nvl72/ — 186 GB HBM3e per GPU (13.4 TB / 72)"
+      interconnect_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/gb200-nvl72/ — NVLink 5 1.8 TB/s bidirectional per GPU (not NVL72 130 TB/s domain total)"
+      arch: "NVIDIA Blackwell GPU in GB200 (per-GPU row)"
+      sm_count: "Same Blackwell GPU package class as B200 — 148 enabled SMs"
+      l2_bytes: "Same Blackwell GPU package — 126 MB L2 → 126 * 2^20 bytes"
+
+  - sku: L40S
+    sku_variant: PCIe
+    peak_flops_fp16_per_s: 3.6205e+14
+    peak_flops_fp8_per_s: 7.33e+14
+    peak_flops_fp4_per_s: null
+    peak_flops_fp32_per_s: 9.16e+13
+    hbm_bw_bytes_per_s: 8.64e+11
+    hbm_capacity_bytes: 4.8e+10
+    interconnect_bw_bytes_per_s: 6.4e+10
+    arch: ada
+    sm_count: 142
+    l2_bytes: 100663296
+    sources:
+      peak_flops_fp16_per_s: "https://www.nvidia.com/en-us/data-center/l40s/ — BF16/FP16 Tensor Core 362.05 | 733* (dense|sparse)"
+      peak_flops_fp8_per_s: "https://www.nvidia.com/en-us/data-center/l40s/ — FP8 Tensor Core 733 | 1466* (dense|sparse)"
+      peak_flops_fp4_per_s: "n/a — Ada L40S has no FP4 tensor path"
+      peak_flops_fp32_per_s: "https://www.nvidia.com/en-us/data-center/l40s/ — FP32 91.6 TFLOPS (CUDA-core)"
+      hbm_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/l40s/ — GDDR6 864 GB/s"
+      hbm_capacity_bytes: "https://www.nvidia.com/en-us/data-center/l40s/ — 48 GB GDDR6 with ECC"
+      interconnect_bw_bytes_per_s: "https://www.nvidia.com/en-us/data-center/l40s/ — PCIe Gen4 x16 64 GB/s bidirectional; NVLink Support: No"
+      arch: "https://www.nvidia.com/en-us/data-center/l40s/ — Ada Lovelace AD102"
+      sm_count: "L40S — 142 SMs (18176 CUDA cores / 128)"
+      l2_bytes: "Ada AD102 — 96 MB L2 → 96 * 2^20 bytes"
