@@ -2,8 +2,9 @@
 # Build the gitm-ready job image on this node, once: the vLLM image plus what
 # gitm's CUPTI collector needs to compile and run inside a job.
 #
-#   sudo ./build-image.sh                       # from the pre-imported vLLM image
-#   sudo ./build-image.sh --gitm-ref main       # which gitm to test-build against
+#   sudo ./build-image.sh                                  # from the pre-imported vLLM image
+#   sudo ./build-image.sh --gitm-ref main                  # which gitm to build in
+#   sudo ./build-image.sh --gitm-src /tmp/gitm-src.tar.gz  # use a pre-fetched source tree
 #
 # Adds to the image:
 #   * a C compiler (build-essential)
@@ -14,17 +15,32 @@
 # toolchain fails here instead of inside someone's job.
 # The result becomes the default job image (DEFAULT_IMAGE in /etc/gitm-gpu/config).
 # Run on every GPU node. Idempotent; rebuilds when re-run.
+#
+# gitm (the repo is private) is obtained one of two ways, both host-side; the
+# SOURCE TREE, never a credential, is copied into the build container and
+# pip-installed from a local path. Nothing reaches the image or any job container.
+#   1. --gitm-src <dir|tarball>  : a source tree fetched elsewhere (e.g. a laptop
+#                                  that already has repo read access). No node creds.
+#   2. otherwise                 : fetched here with the read-only deploy key
+#                                  ($GITM_KEY), if it is registered on the repo.
 set -euo pipefail
 
 SRC=""
 OUT="/var/lib/gitm/images/gitm-vllm.sqsh"
 GITM_REF="main"
+GITM_KEY="/etc/gitm-gpu/deploy_key_gitm_labs"   # read-only deploy key for GitM-Labs/runtime
+GITM_REPO="git@github.com:GitM-Labs/runtime"
+GITM_SRC=""                                     # pre-fetched source tree (dir or .tar.gz)
+GITM_SHA_ARG=""                                 # provenance sha for a pre-fetched source
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --from)     SRC="$2"; shift 2 ;;
     --out)      OUT="$2"; shift 2 ;;
     --gitm-ref) GITM_REF="$2"; shift 2 ;;
-    -h|--help)  sed -n '2,17p' "$0"; exit 0 ;;
+    --gitm-key) GITM_KEY="$2"; shift 2 ;;
+    --gitm-src) GITM_SRC="$2"; shift 2 ;;
+    --gitm-sha) GITM_SHA_ARG="$2"; shift 2 ;;
+    -h|--help)  sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -39,8 +55,43 @@ export ENROOT_DATA_PATH=/var/lib/enroot/data/root ENROOT_CACHE_PATH=/var/lib/enr
 export ENROOT_RUNTIME_PATH=/run/enroot/root
 mkdir -p "$ENROOT_DATA_PATH" "$ENROOT_CACHE_PATH" "$ENROOT_RUNTIME_PATH"
 NAME="gitm-build-$$"
-cleanup() { enroot remove --force "$NAME" >/dev/null 2>&1 || true; }
+SRCDIR=$(mktemp -d)
+cleanup() { enroot remove --force "$NAME" >/dev/null 2>&1 || true; rm -rf "$SRCDIR"; }
 trap cleanup EXIT
+
+if [[ -n "$GITM_SRC" ]]; then
+  step "Using pre-fetched gitm source: $GITM_SRC"
+  if [[ -d "$GITM_SRC" ]]; then
+    cp -a "$GITM_SRC/." "$SRCDIR/"
+  elif [[ -f "$GITM_SRC" ]]; then
+    tar xzf "$GITM_SRC" -C "$SRCDIR"
+    # a tarball built on macOS can carry AppleDouble ._* sidecars (and xattrs) with
+    # odd perms; drop them so the tree is clean, installable, and removable.
+    find "$SRCDIR" -name '._*' -delete 2>/dev/null || true
+    # flatten a single top-level dir (e.g. a GitHub-style owner-repo-sha/ tarball)
+    mapfile -t _top < <(ls -A "$SRCDIR")
+    if [[ ${#_top[@]} -eq 1 && -d "$SRCDIR/${_top[0]}" ]]; then
+      shopt -s dotglob; mv "$SRCDIR/${_top[0]}"/* "$SRCDIR/"; rmdir "$SRCDIR/${_top[0]}"; shopt -u dotglob
+    fi
+  else
+    echo "gitm source not found: $GITM_SRC" >&2; exit 1
+  fi
+  [[ -f "$SRCDIR/pyproject.toml" || -f "$SRCDIR/setup.py" ]] \
+    || { echo "provided source has no pyproject.toml/setup.py at its root" >&2; exit 1; }
+  GITM_SHA="${GITM_SHA_ARG:-unknown}"
+  echo "gitm source ready ($GITM_REF @ ${GITM_SHA:0:12})"
+else
+  [[ -r "$GITM_KEY" ]] || { echo "no --gitm-src given and deploy key not readable: $GITM_KEY" >&2; exit 1; }
+  step "Fetching gitm source ($GITM_REF) with the read-only deploy key"
+  export GIT_SSH_COMMAND="ssh -i $GITM_KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+  git init -q "$SRCDIR"
+  git -C "$SRCDIR" remote add origin "$GITM_REPO"
+  git -C "$SRCDIR" fetch -q --depth 1 origin "$GITM_REF"
+  git -C "$SRCDIR" checkout -q FETCH_HEAD
+  GITM_SHA=$(git -C "$SRCDIR" rev-parse HEAD)
+  rm -rf "$SRCDIR/.git"
+  echo "gitm $GITM_REF @ $GITM_SHA"
+fi
 
 step "Unpacking $SRC"
 enroot create --name "$NAME" "$SRC" >/dev/null
@@ -51,6 +102,8 @@ step "Installing build tools, CUDA headers and libcupti ${DRIVER_MAJOR} inside t
 # unpacked rootfs and run through a replacement rc file that skips the entry point.
 ROOTFS="$ENROOT_DATA_PATH/$NAME"
 [[ -d "$ROOTFS" ]] || { echo "unpacked rootfs not found at $ROOTFS" >&2; exit 1; }
+rm -rf "$ROOTFS/gitm-src"
+cp -a "$SRCDIR" "$ROOTFS/gitm-src"
 cat > "$ROOTFS/gitm-build.sh" <<'IN'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive PIP_ROOT_USER_ACTION=ignore
@@ -84,8 +137,9 @@ else
   pip install -q "nvidia-cuda-cupti-cu${DRIVER_MAJOR}"
 fi
 
-# Install gitm and compile the collector once, as a check of the toolchain.
-pip install -q "gitm-labs[nvidia] @ https://github.com/GitM-Labs/runtime/archive/${GITM_REF}.tar.gz"
+# Install gitm from the local source tree (fetched on the host) and compile the
+# collector once, as a check of the toolchain. No network fetch, no credential.
+pip install -q "/gitm-src[nvidia]"
 export CUDA_HOME=/usr/local/cuda
 python3 -m gitm.tracer._cupti.build
 python3 - <<'PY'
@@ -97,14 +151,20 @@ PY
 # Let job users (non-root inside the container) rebuild it after reinstalling gitm.
 chmod -R a+rwX "$(python3 -c 'import gitm, os; print(os.path.dirname(gitm.__file__))')"
 echo 'export CUDA_HOME=/usr/local/cuda' > /etc/profile.d/gitm-cuda.sh
-rm -f /gitm-build.sh
+# Provenance marker (addresses the "no image version" gap): which gitm is baked in.
+printf '{"gitm_ref":"%s","gitm_sha":"%s","built":"%s"}\n' \
+  "$GITM_REF" "$GITM_SHA" "$(date -u +%FT%TZ)" > /etc/gitm-image-version
+# cleanup must never fail the build (gitm is already installed); be defensive.
+chmod -R u+rwX /gitm-src 2>/dev/null || true
+rm -rf /gitm-build.sh /gitm-src 2>/dev/null || true
 IN
 RC=$(mktemp); trap 'rm -f "$RC"; cleanup' EXIT
 printf '#!/bin/sh\nexec /bin/bash /gitm-build.sh\n' > "$RC"
 # --root: root inside the container only. NVIDIA_VISIBLE_DEVICES=void: no GPUs
 # are needed (or touched) to build.
 enroot start --root --rw --rc "$RC" \
-  --env NVIDIA_VISIBLE_DEVICES=void --env DRIVER_MAJOR="$DRIVER_MAJOR" --env GITM_REF="$GITM_REF" \
+  --env NVIDIA_VISIBLE_DEVICES=void --env DRIVER_MAJOR="$DRIVER_MAJOR" \
+  --env GITM_REF="$GITM_REF" --env GITM_SHA="$GITM_SHA" \
   "$NAME"
 
 step "Saving $OUT"
@@ -117,4 +177,4 @@ if grep -q '^DEFAULT_IMAGE=' /etc/gitm-gpu/config; then
 else
   echo "DEFAULT_IMAGE=$OUT" >> /etc/gitm-gpu/config
 fi
-step "Done: $OUT ($(du -h "$OUT" | cut -f1)) is now the default job image on $(hostname -s)"
+step "Done: $OUT ($(du -h "$OUT" | cut -f1)) baked gitm $GITM_REF @ ${GITM_SHA:0:12} on $(hostname -s)"
