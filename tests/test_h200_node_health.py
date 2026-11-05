@@ -270,13 +270,16 @@ def test_xid_mid_run_caught(tmp_path: Path):
 
 
 def test_dead_vllm_caught(tmp_path: Path):
+    # Mid-run death lasting beyond shutdown grace (not capture teardown).
     pre = _healthy_snap(phase="pre", require_vllm=True)
-    s1 = _healthy_snap(phase="sample", ts=1.5, vllm_alive=True, require_vllm=True)
-    s2 = _healthy_snap(phase="sample", ts=1.6, vllm_alive=False, require_vllm=True)
+    s1 = _healthy_snap(phase="sample", ts=1.0, vllm_alive=True, require_vllm=True)
+    s2 = _healthy_snap(phase="sample", ts=10.0, vllm_alive=False, require_vllm=True)
+    s3 = _healthy_snap(phase="sample", ts=20.0, vllm_alive=False, require_vllm=True)
+    s4 = _healthy_snap(phase="sample", ts=30.0, vllm_alive=False, require_vllm=True)
     post = _healthy_snap(
-        phase="post", ts=2.0, vllm_alive=False, require_vllm=True
+        phase="post", ts=35.0, vllm_alive=False, require_vllm=True
     )
-    window = health.eval_window([pre, s1, s2, post])
+    window = health.eval_window([pre, s1, s2, s3, s4, post])
     assert window["healthy"] is False
     assert "vllm_liveness" in window["failed_signals"]
 
@@ -286,6 +289,97 @@ def test_dead_vllm_caught(tmp_path: Path):
     assert result.verdict == "invalid_run"
     nh = next(c for c in result.checks if c.name == "node_health_window")
     assert "vllm_liveness" in nh.evidence["failed_signals"]
+
+
+def test_vllm_shutdown_at_end_within_grace_is_ok():
+    # Capture tears down the server a few seconds before host post.
+    pre = _healthy_snap(phase="pre", require_vllm=True)
+    s1 = _healthy_snap(phase="sample", ts=1.0, vllm_alive=True, require_vllm=True)
+    s2 = _healthy_snap(phase="sample", ts=100.0, vllm_alive=True, require_vllm=True)
+    s3 = _healthy_snap(phase="sample", ts=105.0, vllm_alive=False, require_vllm=True)
+    post = _healthy_snap(
+        phase="post", ts=107.0, vllm_alive=False, require_vllm=True
+    )
+    window = health.eval_window([pre, s1, s2, s3, post])
+    assert window["healthy"] is True
+    assert "vllm_liveness" not in window["failed_signals"]
+
+
+def test_vllm_never_seen_is_unhealthy():
+    records = [
+        _healthy_snap(phase="pre", require_vllm=True),
+        _healthy_snap(phase="sample", ts=1.5, vllm_alive=False, require_vllm=True),
+        _healthy_snap(phase="post", ts=2.0, vllm_alive=False, require_vllm=True),
+    ]
+    window = health.eval_window(records)
+    assert window["healthy"] is False
+    assert "vllm_liveness" in window["failed_signals"]
+
+
+def test_requeue_concat_uses_latest_attempt_only():
+    # Prior attempt: serve + shutdown + power_cap Active mid-run (would fail alone).
+    prior = [
+        _healthy_snap(phase="pre", ts=1.0, require_vllm=True),
+        _healthy_snap(
+            phase="sample",
+            ts=2.0,
+            vllm_alive=True,
+            require_vllm=True,
+            power=[["700", "700", "Active"] for _ in range(8)],
+        ),
+        _healthy_snap(phase="sample", ts=3.0, vllm_alive=False, require_vllm=True),
+        _healthy_snap(phase="post", ts=4.0, vllm_alive=False, require_vllm=True),
+    ]
+    # Latest attempt: clean serve, brief trailing dead within grace.
+    latest = [
+        _healthy_snap(phase="pre", ts=10.0, require_vllm=True),
+        _healthy_snap(phase="sample", ts=11.0, vllm_alive=True, require_vllm=True),
+        _healthy_snap(phase="sample", ts=20.0, vllm_alive=True, require_vllm=True),
+        _healthy_snap(phase="sample", ts=21.0, vllm_alive=False, require_vllm=True),
+        _healthy_snap(phase="post", ts=22.0, vllm_alive=False, require_vllm=True),
+    ]
+    window = health.eval_window(prior + latest)
+    assert window["healthy"] is True
+    assert window["failed_signals"] == []
+    assert window["pre_ts"] == 10.0
+    assert window["post_ts"] == 22.0
+    assert window["n_samples"] == 3
+
+
+def test_summarize_stack_versions_from_latest_attempt(tmp_path: Path):
+    evidence = tmp_path / "node_health.jsonl"
+    window = tmp_path / "node_health_window.json"
+    old_versions = {
+        "driver_version": "old-driver",
+        "cuda_version": "12.0",
+        "torch_cuda_version": None,
+        "nccl_version": None,
+        "source": "host_nvidia_smi",
+    }
+    new_versions = {
+        "driver_version": "new-driver",
+        "cuda_version": "12.8",
+        "torch_cuda_version": None,
+        "nccl_version": None,
+        "source": "host_nvidia_smi",
+    }
+    rows = [
+        _healthy_snap(phase="pre", ts=1.0, stack_versions=old_versions),
+        _healthy_snap(phase="sample", ts=1.5),
+        _healthy_snap(phase="post", ts=2.0),
+        _healthy_snap(phase="pre", ts=10.0, stack_versions=new_versions),
+        _healthy_snap(phase="sample", ts=10.5),
+        _healthy_snap(phase="post", ts=11.0),
+    ]
+    evidence.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    rc = health.summarize(
+        Namespace(out=str(evidence), window=str(window), job="42")
+    )
+    result = json.loads(window.read_text())
+    assert rc == 0
+    assert result["healthy"] is True
+    assert result["stack_versions"] == new_versions
+    assert result["pre_ts"] == 10.0
 
 
 def test_custom_job_does_not_require_vllm():

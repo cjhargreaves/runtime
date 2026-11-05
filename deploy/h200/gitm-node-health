@@ -20,6 +20,9 @@ THRESHOLDS: dict[str, Any] = {
     "shm_min_size_g": 16,
     "shm_max_used_pct": 90.0,
     "sampler_period_s": 5.0,
+    # Capture tears down vLLM before host post; allow a short trailing-dead
+    # suffix. Longer gaps are mid-run server death.
+    "vllm_shutdown_grace_s": 15.0,
     "max_requeues": 2,
     "clocks_bad_bits": 0xE8,  # HW slowdown, SW/HW thermal, HW power brake
     "clocks_bad_fields": (
@@ -186,7 +189,57 @@ def eval_snapshot(snap: dict[str, Any]) -> list[str]:
     return failed
 
 
+def _vllm_liveness_failed(
+    samples: list[dict[str, Any]], post: dict[str, Any] | None
+) -> bool:
+    """True if vLLM never appeared, flapped, or stayed dead longer than grace.
+
+    Intentional capture shutdown leaves a short trailing-dead suffix before
+    host post; that is OK. Mid-run death spanning beyond vllm_shutdown_grace_s
+    still fails.
+    """
+    seen = False
+    first_dead_ts: float | None = None
+    for row in samples:
+        if row.get("vllm_alive"):
+            if first_dead_ts is not None:
+                return True  # alive again after death
+            seen = True
+            continue
+        if seen and first_dead_ts is None:
+            try:
+                first_dead_ts = float(row["ts"])
+            except (KeyError, TypeError, ValueError):
+                return True
+    if not seen:
+        return True
+    if first_dead_ts is None:
+        return False
+    end = post or samples[-1]
+    try:
+        end_ts = float(end["ts"])
+        last_ts = float(samples[-1]["ts"])
+    except (KeyError, TypeError, ValueError):
+        return True
+    # Anchor to the later of post vs last sample (ordering can skew slightly).
+    return (max(end_ts, last_ts) - first_dead_ts) > float(
+        THRESHOLDS["vllm_shutdown_grace_s"]
+    )
+
+
+def _latest_attempt(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Slurm requeue reuses the same jsonl; keep only the last pre→… segment."""
+    last_pre = max(
+        (i for i, row in enumerate(records) if row.get("phase") == "pre"),
+        default=None,
+    )
+    if last_pre is None:
+        return records
+    return records[last_pre:]
+
+
 def eval_window(records: list[dict[str, Any]]) -> dict[str, Any]:
+    records = _latest_attempt(records)
     pre = next((r for r in records if r.get("phase") == "pre"), None)
     post = next((r for r in records if r.get("phase") == "post"), None)
     samples = [r for r in records if r.get("phase") == "sample"]
@@ -200,13 +253,7 @@ def eval_window(records: list[dict[str, Any]]) -> dict[str, Any]:
         if row.get("xid_error") or set(row.get("xid_lines", [])) - baseline:
             failed.add("dmesg_xid")
     if any(row.get("require_vllm") for row in records):
-        seen_vllm = False
-        for row in samples:
-            if row.get("vllm_alive"):
-                seen_vllm = True
-            elif seen_vllm:
-                failed.add("vllm_liveness")
-        if samples and not seen_vllm:
+        if samples and _vllm_liveness_failed(samples, post):
             failed.add("vllm_liveness")
     source = post or pre or (samples[-1] if samples else {})
     return {
@@ -262,12 +309,16 @@ def _stop(path: Path) -> None:
 
 
 def pre(args: argparse.Namespace) -> int:
+    out = Path(args.out)
+    # Requeue reuses OUT_HOST; drop prior attempt rows so summarize is clean.
+    _stop(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("")
     row = snapshot("pre")
     row["job_id"] = args.job
     row["require_vllm"] = args.require_vllm
     versions = _stack_versions()
     row["stack_versions"] = versions
-    out = Path(args.out)
     _append(out, row)
     (out.parent / "stack_versions.json").write_text(json.dumps(versions, indent=2) + "\n")
     failed = eval_snapshot(row)
@@ -311,9 +362,10 @@ def summarize(args: argparse.Namespace) -> int:
     output = Path(args.window) if args.window else path.with_name("node_health_window.json")
     try:
         rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-        result = eval_window(rows)
+        latest = _latest_attempt(rows)
+        result = eval_window(latest)
         result["job_id"] = args.job
-        pre = next((r for r in rows if r.get("phase") == "pre"), None)
+        pre = next((r for r in latest if r.get("phase") == "pre"), None)
         if pre and isinstance(pre.get("stack_versions"), dict):
             result["stack_versions"] = pre["stack_versions"]
     except (OSError, json.JSONDecodeError) as exc:
