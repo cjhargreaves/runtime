@@ -132,7 +132,7 @@ _ENTRIES: tuple[Primitive, ...] = (
         "8", "framework-bound launch",
         "additive", "partition", "launch-scale gaps; not separable from row 23",
         "an untraced arm; runtime API records", group="G1",
-        levers=("cuda_graphs_enable", "max_seq_len_to_capture_dynamic"),
+        levers=("cuda_graphs_enable",),
     ),
     Primitive(
         "9", "GPU starvation",

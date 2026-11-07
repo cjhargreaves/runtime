@@ -99,7 +99,7 @@ def test_the_engine_and_scheduler_levers_are_marked_whole_step():
     for knob in ("max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization",
                  "enforce_eager", "tensor_parallel_size", "pipeline_parallel_size",
                  "enable_chunked_prefill", "async_scheduling", "scheduling_policy",
-                 "num_speculative_tokens", "max_seq_len_to_capture", "enable_dbo"):
+                 "num_speculative_tokens", "enable_dbo"):
         assert by_knob[knob].whole_step is True, knob
 
 

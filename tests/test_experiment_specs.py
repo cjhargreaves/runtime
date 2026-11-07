@@ -139,12 +139,25 @@ def test_a_lever_the_baseline_already_runs_under_a_different_spelling():
 
 def test_an_env_lever_is_emitted_but_marked_unattributable():
     """Worth running; its result cannot be read back, because knob_difference
-    sees only serve_argv."""
-    arms, _ = plan_arms(BASE, [s for s in LIB if s.name == "attention_backend_flashinfer"])
+    sees only serve_argv. No catalogue lever is an env var any more, so this
+    one is made up."""
+    flashinfer = next(s for s in LIB if s.name == "attention_backend_flashinfer")
+    env_lever = flashinfer.model_copy(update={"knob": "VLLM_SOME_SETTING"})
+    arms, _ = plan_arms(BASE, [env_lever])
     arm = arms[0]
-    assert arm.env == {"VLLM_ATTENTION_BACKEND": "FLASHINFER"}
+    assert arm.env == {"VLLM_SOME_SETTING": "FLASHINFER"}
     assert list(arm.serve_argv) == BASE   # the server differs only in environment
     assert arm.ingestable is False
+
+
+def test_the_attention_backend_lever_is_a_server_flag():
+    """vLLM stopped reading VLLM_ATTENTION_BACKEND in 0.15, so the lever is the
+    --attention-backend flag, and its result can be read back."""
+    arms, _ = plan_arms(BASE, [s for s in LIB if s.name == "attention_backend_flashinfer"])
+    arm = arms[0]
+    assert arm.env == {}
+    assert list(arm.serve_argv) == BASE + ["--attention-backend", "FLASHINFER"]
+    assert arm.ingestable is True
 
 
 def test_a_candidate_the_ranking_rejected_is_not_emitted():
@@ -250,7 +263,7 @@ def test_unreachable_levers_are_always_in_the_file(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["enable_expert_parallel", "kv_cache_dtype_fp8",
-                                  "preemption_mode_swap", "quantization_awq"])
+                                  "attention_backend_flashinfer", "quantization_awq"])
 def test_named_levers_each_round_trip(name):
     """A spread of value kinds: bool, string, enum-ish string, string."""
     arms, _ = plan_arms(BASE, [s for s in LIB if s.name == name])

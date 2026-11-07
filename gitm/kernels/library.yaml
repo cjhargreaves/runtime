@@ -60,7 +60,7 @@ interventions:
     applicability:
       workloads: [vllm-decode]
       requires_dtype: [fp16, bf16]
-      requires_hardware: [A100, H100, H200, B200, L40S]
+      requires_hardware: [A100, H100, H200, B200, L40S, B300, GB200, GB300, MI300X, MI355X]
     safety:
       tier: moderate
       requires_rollback_window_s: 120
@@ -111,28 +111,6 @@ interventions:
       notes: Interacts with gpu_memory_utilization; tune one lever at a time.
     review: null
 
-  - name: swap_space_dynamic
-    lever_class: 1
-    restart_cost: restart
-    summary: Sweep CPU swap relative to whatever this engine already has
-      configured (not one hardcoded 4 GiB) to avoid preemption stalls.
-    knob: swap_space
-    value: 4  # fallback; also the outcome when current swap_space is 0 (common
-      # default) — 0 * any multiplier stays 0, so the sweep collapses to this.
-    value_multiplier_grid: *sweep_grid
-    applies_to_kernels: [attn_score_value]  # preemption/swap is the KV-cache path
-    expected_delta_mean: 0.03
-    expected_delta_lo: -0.01
-    expected_delta_hi: 0.07
-    source: https://docs.vllm.ai/en/latest/serving/engine_args.html
-    applicability:
-      workloads: [vllm-decode]
-    safety:
-      tier: low_risk
-      requires_rollback_window_s: 60
-      notes: Swap I/O can regress latency-bound workloads; keep only on a positive delta.
-    review: null
-
   - name: gpu_memory_utilization_dynamic
     lever_class: 1
     restart_cost: restart
@@ -176,26 +154,6 @@ interventions:
       tier: moderate
       requires_rollback_window_s: 120
       notes: Structural (needs restart); watch for transfer-latency regressions on small models.
-    review: null
-
-  - name: preemption_mode_swap
-    lever_class: 1
-    restart_cost: restart
-    summary: Swap preempted KV blocks to host instead of recomputing them under memory pressure.
-    knob: preemption_mode
-    value: swap
-    applies_to_kernels: [attn_score_value]  # preemption is the KV-cache path
-    expected_delta_mean: 0.03
-    expected_delta_lo: -0.01
-    expected_delta_hi: 0.07
-    source: https://docs.vllm.ai/en/latest/serving/engine_args.html
-    applicability:
-      workloads: [vllm-decode]
-      other: Only matters under real preemption pressure; neutral otherwise.
-    safety:
-      tier: low_risk
-      requires_rollback_window_s: 60
-      notes: Swap I/O can regress latency-bound workloads; keep only on a positive delta.
     review: null
 
   # --- Tier 2: medium-effort levers -----------------------------------------
@@ -304,7 +262,9 @@ interventions:
     lever_class: 1
     restart_cost: restart
     summary: Swap the attention backend to FlashInfer for fused decode attention.
-    knob: VLLM_ATTENTION_BACKEND
+    # The --attention-backend flag. vLLM stopped reading the old
+    # VLLM_ATTENTION_BACKEND env var in 0.15, so setting it changed nothing.
+    knob: attention_backend
     value: FLASHINFER
     applies_to_kernels: [attn_score_value]  # attention kernel swap only
     # A different attention kernel for the same work: if the attention already
@@ -316,7 +276,9 @@ interventions:
     source: https://docs.vllm.ai/en/latest/serving/engine_args.html
     applicability:
       workloads: [vllm-decode]
-      requires_hardware: [A100, H100, H200, B200]
+      # Not Blackwell: vLLM already defaults to FlashInfer there. MLA models
+      # are refused by vllm_knobs.KNOB_CONFLICTS.
+      requires_hardware: [A100, H100, H200]
       requires_dtype: [fp16, bf16]
     safety:
       tier: high_risk
@@ -362,7 +324,7 @@ interventions:
     source: https://docs.vllm.ai/en/latest/serving/distributed_serving.html
     applicability:
       workloads: [vllm-decode]
-      requires_hardware: [A100, H100, H200, B200]
+      requires_hardware: [A100, H100, H200, B200, B300, GB200, GB300, MI300X, MI355X]
       other: Adds all-reduce per layer; only wins when memory-bound, not compute-bound.
     safety:
       tier: high_risk
@@ -413,29 +375,6 @@ interventions:
       notes: Graph capture raises warmup memory; watch for OOM on first capture.
     review: null
 
-  - name: max_seq_len_to_capture_dynamic
-    lever_class: 1
-    restart_cost: restart
-    summary: Sweep CUDA-graph capture length relative to whatever this engine
-      already captures (not one hardcoded 8192) so long contexts stay graphed.
-    knob: max_seq_len_to_capture
-    value: 8192  # offline/predict-only fallback when there's no live engine to scale
-    value_multiplier_grid: *sweep_grid
-    whole_step: true  # extends graph-capture scope for the whole step
-    expected_delta_mean: 0.04
-    expected_delta_lo: -0.02
-    expected_delta_hi: 0.10
-    source: https://docs.vllm.ai/en/latest/serving/engine_args.html
-    applicability:
-      workloads: [vllm-decode]
-      min_kv_cache_len: 2048
-      other: Only matters when sequences exceed the default capture length.
-    safety:
-      tier: moderate
-      requires_rollback_window_s: 180
-      notes: More captured graphs => more warmup memory; gate on OOM history.
-    review: null
-
   - name: pipeline_parallel_size_2
     lever_class: 1
     restart_cost: rebuild
@@ -449,7 +388,7 @@ interventions:
     source: https://docs.vllm.ai/en/latest/serving/distributed_serving.html
     applicability:
       workloads: [vllm-decode]
-      requires_hardware: [A100, H100, H200, B200]
+      requires_hardware: [A100, H100, H200, B200, B300, GB200, GB300, MI300X, MI355X]
       other: Pipeline bubbles hurt low-batch decode; mainly a memory-fit lever.
     safety:
       tier: high_risk
@@ -538,7 +477,7 @@ interventions:
     source: https://docs.vllm.ai/en/stable/configuration/engine_args/
     applicability:
       workloads: [vllm-decode]
-      requires_hardware: [A100, H100, H200]
+      requires_hardware: [A100, H100, H200, B200, B300, GB200, GB300, MI300X, MI355X]
       other: >-
         Multi-GPU only. Trades per-layer all-reduce for all-to-all dispatch/combine
         and keeps per-expert GEMMs full-width instead of halving them, but makes

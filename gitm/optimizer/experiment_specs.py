@@ -30,7 +30,7 @@ than silently broken:
   baseline rather than on the lever.
 * **A lever the baseline already runs.** Emitting it produces an arm identical
   to the baseline, which measures nothing.
-* **An environment-variable lever.** ``VLLM_ATTENTION_BACKEND`` is not a server
+* **An environment-variable lever.** A ``VLLM_*`` setting is not a server
   flag, and ``knob_difference`` reads only ``serve_argv``, so nothing in the
   return path can see it. The arm is still worth running; its result cannot be
   attributed automatically, and saying so is better than emitting it as though
@@ -79,7 +79,7 @@ def is_env_knob(knob: str) -> bool:
     """Whether this knob is an environment variable rather than a server flag.
 
     By spelling, which is the catalogue's own convention and the only signal
-    available: ``VLLM_ATTENTION_BACKEND`` against ``enable_expert_parallel``. A
+    available: ``VLLM_LOGGING_LEVEL`` against ``enable_expert_parallel``. A
     knob is one or the other, never both, and the server reads them by different
     routes.
     """

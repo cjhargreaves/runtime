@@ -87,11 +87,11 @@ class InterventionSpec(BaseModel):
     #:
     #: Separate from ``applies_to_kernels``, which says which kernels the lever
     #: touches — what coverage needs — and *not* where its gain comes from. Most
-    #: op-scoped levers in the catalogue fail this: five of the six scoped to
-    #: ``attn_score_value`` work through cache capacity, host swap or avoided
-    #: recomputation (``kv_cache_dtype_fp8`` doubles capacity,
-    #: ``preemption_mode_swap`` swaps instead of recomputing), and none of those
-    #: need the attention kernels to be above their floor to pay off. Reading the
+    #: op-scoped levers in the catalogue fail this: three of the four scoped to
+    #: ``attn_score_value`` work through cache layout or capacity
+    #: (``kv_cache_dtype_fp8`` doubles capacity, ``cpu_offload_gb_4`` frees HBM
+    #: for it), and none of those need the attention kernels to be above their
+    #: floor to pay off. Reading the
     #: two fields as one would reject them on a sound measurement and wrong
     #: reasoning.
     #:

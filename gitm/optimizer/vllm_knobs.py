@@ -24,6 +24,7 @@ import json
 import os
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Literal
 
 from gitm.kernels.spec import InterventionSpec
@@ -71,7 +72,6 @@ _KNOBS: dict[str, KnobSpec] = {
     "gpu_memory_utilization": KnobSpec(
         "gpu_memory_utilization", "cache_config.gpu_memory_utilization", "structural"
     ),
-    "swap_space": KnobSpec("swap_space", "cache_config.swap_space_bytes", "structural"),
     "enable_prefix_caching": KnobSpec(
         "enable_prefix_caching", "cache_config.enable_prefix_caching", "structural"
     ),
@@ -103,9 +103,6 @@ _KNOBS: dict[str, KnobSpec] = {
         "num_speculative_tokens", "speculative_config.num_speculative_tokens", "structural"
     ),
     "enforce_eager": KnobSpec("enforce_eager", "model_config.enforce_eager", "structural"),
-    "max_seq_len_to_capture": KnobSpec(
-        "max_seq_len_to_capture", "model_config.max_seq_len_to_capture", "structural"
-    ),
     "max_model_len": KnobSpec("max_model_len", "model_config.max_model_len", "structural"),
     "disable_sliding_window": KnobSpec(
         "disable_sliding_window", "model_config.disable_sliding_window", "structural"
@@ -138,12 +135,16 @@ _KNOBS: dict[str, KnobSpec] = {
     "data_parallel_size": KnobSpec(
         "data_parallel_size", "parallel_config.data_parallel_size", "structural"
     ),
+    "attention_backend": KnobSpec(
+        "attention_backend", "attention_config.backend", "structural"
+    ),
     # Env-var knob: read by vLLM at construction → structural.
     "VLLM_ATTENTION_BACKEND": KnobSpec(
         "VLLM_ATTENTION_BACKEND", "env:VLLM_ATTENTION_BACKEND", "structural"
     ),
     # Prerequisite flags for the table below — not applied standalone, only read.
     "enable_dbo": KnobSpec("enable_dbo", "scheduler_config.enable_dbo", "structural"),
+    "use_mla": KnobSpec("use_mla", "model_config.use_mla", "structural"),
     "moe_backend": KnobSpec("moe_backend", "model_config.moe_backend", "structural"),
 }
 
@@ -273,6 +274,31 @@ def unmet_prerequisite(engine: Any | None, knob: str) -> str | None:
         return f"prerequisite {prereq!r} unknown on this engine"
 
 
+#: (knob, value, flag) — setting the knob to that value is refused while the
+#: flag is on. vLLM won't start FlashInfer on an MLA model ("MLA not supported").
+KNOB_CONFLICTS: tuple[tuple[str, Any, str], ...] = (
+    ("attention_backend", "FLASHINFER", "use_mla"),
+)
+
+
+def active_conflict(engine: Any | None, knob: str, value: Any) -> str | None:
+    """None if setting ``knob`` to ``value`` conflicts with nothing on ``engine``
+    — else the rejection reason. No engine means nothing launches, so nothing
+    to refuse; an engine that can't report the flag is refused."""
+    flag = next(
+        (f for k, v, f in KNOB_CONFLICTS if k == knob and str(v).upper() == str(value).upper()),
+        None,
+    )
+    if flag is None or engine is None:
+        return None
+    try:
+        if not get_knob(engine, flag):
+            return None
+        return f"{knob}={value} refused: {flag!r} is on"
+    except AttributeError:
+        return f"conflict {flag!r} unknown on this engine"
+
+
 def current_knob_values(engine: Any | None, knobs: Iterable[str]) -> dict[str, Any]:
     """The engine's current value for each of ``knobs`` it can report.
 
@@ -304,6 +330,8 @@ def noop_reason(spec: InterventionSpec, current_values: Mapping[str, Any]) -> st
         if knob not in current_values:
             return None
         current = current_values[knob]
+        if isinstance(current, Enum):  # attention_config.backend holds a member, not its name
+            current = current.name
         if isinstance(current, bool) != isinstance(target, bool) or current != target:
             return None
     return "baseline no-op: engine already runs " + ", ".join(

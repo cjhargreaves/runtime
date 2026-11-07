@@ -318,7 +318,7 @@ are committed, so this checks only whether the pipeline would reach each one.
 | `intervene` | `--kv-cache-dtype fp8` | **rejected** (hardware) | `kv_cache_dtype_fp8` has `requires_hardware [A100, H100, L40S]` (`library.yaml:60`) |
 | `int-ep` | `--enable-expert-parallel` | **rejected** (hardware) | `enable_expert_parallel` has `requires_hardware [A100, H100, H200]` (`library.yaml:484`); also high_risk; coverage 0.0012 even if admitted |
 | `int-moe-triton` | env `VLLM_ROCM_USE_AITER_MOE=0` | **not representable** | no library entry, not in `_KNOBS`, not on the proposer surface |
-| `int-mla-triton` | `--attention-backend TRITON_MLA` | **not representable** | the only attention-backend lever is `attention_backend_flashinfer` (env `VLLM_ATTENTION_BACKEND=FLASHINFER`), which is hardware-rejected |
+| `int-mla-triton` | `--attention-backend TRITON_MLA` | **not representable** | the only attention-backend lever is `attention_backend_flashinfer` (`--attention-backend FLASHINFER`), which is hardware-rejected |
 | `int-rccl-ring` | env `NCCL_ALGO=Ring` | **not representable** | no collective-algorithm lever exists |
 | `int-tp4` | TP=4 | **not representable** | only `tensor_parallel_size_2` exists, and it is hardware-rejected |
 | `int-eager` | `--enforce-eager` | **not representable** (opposite direction) | the library only has `cuda_graphs_enable` (`enforce_eager=False`), a baseline no-op that takes slot 2 |

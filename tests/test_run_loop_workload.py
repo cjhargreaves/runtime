@@ -258,9 +258,9 @@ def test_vllm_loop_runs_autoresearch(tmp_path: Path, monkeypatch, without_vllm):
     trace telemetry (the serialized same-stream "paged_attention" kernels are
     also roofline-predicted memory-bound at batch=1, so classification is
     memory_bound). With no vLLM installed, the frozen fallback catalog is used
-    — but its two former memory_bound candidates (cpu_offload_gb,
-    preemption_mode) have since graduated to the curated catalog (see
-    library.yaml), so there's honestly nothing left for autoresearch to
+    — but its two former memory_bound candidates are gone (cpu_offload_gb
+    graduated to the curated catalog in library.yaml, preemption_mode left
+    vLLM), so there's honestly nothing left for autoresearch to
     generate here: the catalog absorbing a proven lever is the intended
     lifecycle, not a regression."""
     import gitm.scheduler.loop as loop

@@ -153,9 +153,9 @@ def test_applies_and_keeps_on_measured_win() -> None:
     config: dict = {}
     applicator = DictApplicator(config, measure_fn=lambda spec: 0.10)  # +10% ⇒ keep
 
-    # compute_bound: memory_bound's static candidates (cpu_offload_gb,
-    # preemption_mode) graduated to the curated catalog, so the static table
-    # is empty for it now (see _RULES) — same as idle_stall already was.
+    # compute_bound: memory_bound's static candidates are gone (cpu_offload_gb
+    # graduated to the curated catalog, preemption_mode left vLLM), so the
+    # static table is empty for it now (see _RULES) — same as idle_stall already was.
     results = autoresearch_v0(_trace(), "compute_bound", applicator=applicator)
 
     assert results, "compute_bound has safe standalone proposals"
@@ -410,9 +410,9 @@ def test_engineargs_proposer_scopes_specs_to_target_op() -> None:
 def test_engineargs_offline_fallback_runs_without_vllm(without_vllm) -> None:
     """vLLM isn't importable in CI; the frozen fallback catalog still yields
     candidates for compute_bound, and every candidate stays outside the
-    curated library. memory_bound's fallback knobs (cpu_offload_gb,
-    preemption_mode) graduated to the curated catalog, so the offline path
-    has nothing left for that class — same gap idle_stall already had."""
+    curated library. memory_bound's fallback knobs are gone (cpu_offload_gb
+    graduated to the curated catalog, preemption_mode left vLLM), so the
+    offline path has nothing left for that class — same gap idle_stall already had."""
     catalog = {s.knob for s in load_library()}
     p = EngineArgsProposer()  # default knobs → _engine_arg_knobs() → frozen fallback
     assert p.propose("memory_bound") == []

@@ -100,6 +100,7 @@ from gitm.optimizer.verification_export import (
 )
 from gitm.optimizer.vllm_knobs import (
     KNOB_PREREQUISITES,
+    active_conflict,
     current_knob_values,
     engine_kwargs,
     expand_relative_candidates,
@@ -2026,6 +2027,10 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
             if prereq in values:
                 continue
             return reason
+        for k, v in values.items():
+            reason = active_conflict(engine_now, k, v)
+            if reason is not None:
+                return reason
         return None
 
     claims: list[Claim] = []

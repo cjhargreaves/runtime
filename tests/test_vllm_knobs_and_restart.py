@@ -20,6 +20,7 @@ from gitm.optimizer.apply import (
 )
 from gitm.optimizer.scheduler_attribution import scheduler_causes
 from gitm.optimizer.vllm_knobs import (
+    active_conflict,
     get_knob,
     knob_kind,
     resolve_knob,
@@ -96,6 +97,28 @@ def test_prerequisite_flag_is_not_its_own_prerequisite():
     assert unmet_prerequisite(object(), "enable_dbo") is None
     # The knobs the flag gates are still gated by it.
     assert unmet_prerequisite(off, "dbo_decode_token_threshold") is not None
+
+
+class _MlaModelCfg:
+    def __init__(self, use_mla: bool):
+        self.use_mla = use_mla
+
+
+class _MlaEngine:
+    def __init__(self, use_mla: bool):
+        self.model_config = _MlaModelCfg(use_mla)
+
+
+def test_active_conflict_refuses_flashinfer_on_mla():
+    assert "'use_mla' is on" in active_conflict(_MlaEngine(True), "attention_backend", "FLASHINFER")
+    assert active_conflict(_MlaEngine(False), "attention_backend", "FLASHINFER") is None
+    # Only that value conflicts; other knobs never do.
+    assert active_conflict(_MlaEngine(True), "attention_backend", "FLASH_ATTN") is None
+    assert active_conflict(None, "max_num_seqs", 128) is None
+    assert active_conflict(_MlaEngine(True), "attention_backend", "flashinfer") is not None
+    # Offline nothing launches; a live engine that can't say is refused.
+    assert active_conflict(None, "attention_backend", "FLASHINFER") is None
+    assert "unknown on this engine" in active_conflict(object(), "attention_backend", "FLASHINFER")
 
 
 def test_resolve_relative_value():
@@ -585,6 +608,51 @@ def test_run_loop_vetoes_library_lever_with_unmet_prerequisite(tmp_path, monkeyp
     assert "enable_eplb (prerequisite 'enable_expert_parallel' unknown on this engine)" in report
     # enable_dbo is its own prerequisite flag, so it is not vetoed for lacking itself.
     assert "enable_dbo (prerequisite" not in report
+
+
+@pytest.mark.parametrize("use_mla", [True, False])
+def test_run_loop_vetoes_flashinfer_on_an_mla_model(tmp_path, monkeypatch, use_mla):
+    from contextlib import contextmanager
+
+    import gitm.scheduler.loop as loop
+    from gitm.kernels.spec import Applicability, SafetyGate
+    from gitm.scheduler.loop import LoopConfig, run_loop
+
+    from .conftest import make_kernel, make_trace
+
+    flashinfer = InterventionSpec(
+        name="fi", summary="set attention_backend", knob="attention_backend",
+        value="FLASHINFER", expected_delta_mean=0.07, expected_delta_lo=0.0,
+        expected_delta_hi=0.2, source="test", applies_to_kernels=["paged_attention"],
+        applicability=Applicability(workloads=["vllm-decode"]),
+        safety=SafetyGate(tier="moderate"))
+
+    @contextmanager
+    def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
+        kernels = [make_kernel(f"paged_attention_{i % 4}", start_ns=i * 100, end_ns=i * 100 + 80)
+                   for i in range(80)]
+        yield make_trace(events=kernels, vendor="nvidia", run_id=run_id or "r")
+
+    applied: list[str] = []
+    real_apply = loop.apply_intervention
+
+    def recording_apply(spec, *a, **kw):
+        applied.append(spec.name)
+        return real_apply(spec, *a, **kw)
+
+    monkeypatch.setattr(loop, "capture", fake_capture)
+    monkeypatch.setattr(loop, "sync_device", lambda: None)
+    monkeypatch.setattr(loop, "load_library", lambda workload=None: [flashinfer])
+    monkeypatch.setattr(loop, "apply_intervention", recording_apply)
+
+    engine = _FullEngine()
+    engine.model_config.use_mla = use_mla
+    out = run_loop(LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
+                              scratch=str(tmp_path)))
+
+    vetoed = "fi (attention_backend=FLASHINFER refused: 'use_mla' is on)" in out["report_md"]
+    assert vetoed is use_mla
+    assert applied == ([] if use_mla else ["fi"])
 
 
 class _ParallelCfg:

@@ -229,8 +229,8 @@ def _op_present(trace: Trace, op: str) -> bool:
 # rationales are plausibility arguments, not measured claims.
 _RULES: dict[str, list[tuple[str, object, str]]] = {
     "idle_stall": [],
-    # cpu_offload_gb/preemption_mode moved to library.yaml (curated catalog);
-    # autoresearch only proposes outside the catalog.
+    # cpu_offload_gb moved to library.yaml (curated catalog); autoresearch only
+    # proposes outside the catalog. preemption_mode left vLLM in 0.11.
     "memory_bound": [],
     "compute_bound": [
         ("compilation_config", 3,
@@ -423,7 +423,6 @@ class Knob:
 #: GPU stack) so the generative path still runs offline and deterministically.
 _FALLBACK_KNOBS: tuple[Knob, ...] = (
     Knob("cpu_offload_gb", "int", default=0),
-    Knob("preemption_mode", "enum", default="recompute", choices=("recompute", "swap")),
     Knob("compilation_config", "int", default=0, grid=(2, 3)),
 )
 

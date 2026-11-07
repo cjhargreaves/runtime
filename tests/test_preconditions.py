@@ -66,10 +66,10 @@ def test_catalogue_levers_listing_nvidia_parts_apply_on_h200_and_b200():
     from gitm.kernels.library import load_library
 
     by_name = {s.name: s for s in load_library(workload="vllm-decode")}
-    names = ["kv_cache_dtype_fp8", "attention_backend_flashinfer",
-             "tensor_parallel_size_2", "pipeline_parallel_size_2"]
+    names = ["kv_cache_dtype_fp8", "tensor_parallel_size_2", "pipeline_parallel_size_2"]
     for sku in ("NVIDIA H200", "NVIDIA B200"):
         ctx = GateContext(workload="vllm-decode", dtype="bf16", hardware=sku)
-        for name in names:
+        # FlashInfer is H200 only: Blackwell already runs it by default.
+        for name in names + (["attention_backend_flashinfer"] if sku == "NVIDIA H200" else []):
             ok, reason = applicable(by_name[name], ctx)
             assert ok or "Hardware" not in reason, (sku, name, reason)

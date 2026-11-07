@@ -23,7 +23,7 @@ therefore names one cause and the signal only that cause produces.
 | 5 | Speculative-draft rejection fraction | Rejected draft tokens are wasted work | Diagnosis only; no lever | Yes (`/metrics`), where the server exports the counters; not read by this build |
 | 6 | Structured-output mask overhead | CPU-side guided decoding leaves the GPU idle | Diagnosis only; no lever | With richer records: host CPU counters and the request mix, to split it from row 9 |
 | 7 | Batch-size and context-length step scaling | Expected growth, listed so it is not reported as a fault | Baseline to compare against | With richer records: per-step metadata |
-| 8 | Framework-bound launch | Per-kernel launch overhead, such as a missing CUDA graph | Points to `cuda_graphs_enable`, `max_seq_len_to_capture_dynamic` | No: looks the same as row 23 without an untraced run |
+| 8 | Framework-bound launch | Per-kernel launch overhead, such as a missing CUDA graph | Points to `cuda_graphs_enable` | No: looks the same as row 23 without an untraced run |
 | 9 | GPU starvation | The host CPU cannot feed the GPU | Points to `async_scheduling` | With richer records: the running-requests gauge, to tell it from no demand |
 | 10 | Gap time under a synchronization record | The host blocks in a sync while the GPU idles | Seconds in the window; a code fix, no lever | Yes (trace) |
 | 11 | Gap time under a memcpy record | Host-device copies sit in the gaps | Seconds in the window; a code fix, no lever | Yes (trace) |

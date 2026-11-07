@@ -352,8 +352,7 @@ def test_fired_group_lists_levers_under_their_members():
     assert r["state"] == "fired"
     by_member = {m["member"]: m for m in r["candidate_levers"]}
     assert set(by_member) == {"8", "23"}
-    assert [v["name"] for v in by_member["8"]["levers"]] == ["cuda_graphs_enable",
-                                                             "max_seq_len_to_capture_dynamic"]
+    assert [v["name"] for v in by_member["8"]["levers"]] == ["cuda_graphs_enable"]
     assert by_member["8"]["levers"][0] == {"name": "cuda_graphs_enable", "review": None,
                                            "note": "applicability not checked"}
     assert by_member["23"]["levers"] == []

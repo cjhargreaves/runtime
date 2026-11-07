@@ -189,7 +189,7 @@ docs.vllm.ai) that is **not** in `library.yaml`:
 | Class | Knob | Value | Rationale |
 |-------|------|-------|-----------|
 | `idle_stall` | *(none by default)* | — | dependent prefill/DBO knobs are filtered unless represented by reviewed catalog entries |
-| `memory_bound` | *(none by default)* | — | `cpu_offload_gb` and `preemption_mode` graduated to `library.yaml` (see below) |
+| `memory_bound` | *(none by default)* | — | `cpu_offload_gb` graduated to `library.yaml` (see below); `preemption_mode` left vLLM |
 | `compute_bound` | `compilation_config` | 3 | torch.compile level 3: kernel fusion + piecewise CUDA graphs |
 
 The **rationales are plausibility arguments, not measured claims**. Each proposal

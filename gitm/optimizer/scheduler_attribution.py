@@ -58,11 +58,11 @@ def scheduler_causes(
                 severity=min(1.0, summary.total_preemptions / 10.0),
                 note=(
                     f"{summary.total_preemptions} preemption(s) over the window forced KV "
-                    "recompute; raise gpu_memory_utilization / add swap_space, or lower "
+                    "recompute; raise gpu_memory_utilization, use an fp8 KV cache, or lower "
                     "max_num_seqs to fit the working set."
                 ),
                 motivates_knobs=[
-                    "gpu_memory_utilization", "swap_space", "kv_cache_dtype", "max_num_seqs"
+                    "gpu_memory_utilization", "kv_cache_dtype", "max_num_seqs"
                 ],
             )
         )
