@@ -224,9 +224,8 @@ _REMOVED = ["hft", "hft-lob", "openfold", "alphafold", "af2", "edge", "kitti", "
 
 @pytest.mark.parametrize("label", _REMOVED)
 def test_removed_workloads_are_rejected_before_capture(tmp_path: Path, label: str):
-    """The loop used to prove a curated lever under these labels. Their
-    factories are still registered, so the registry check alone would accept
-    them and the run would finish without that A/B; it must refuse instead."""
+    """The loop used to prove a curated lever under these labels. It refuses
+    them by name, before anything is built, and says why."""
     from gitm import optimize
 
     with pytest.raises(ValueError, match="no longer run by the loop"):
@@ -350,15 +349,25 @@ def test_hft_harness_importable_from_package():
     assert harness.run_pipeline and harness.load_events and harness.select_backend
 
 
-def test_hft_is_registered():
+def test_registry_resolves_vllm_decode_only():
     from gitm.workloads import get_factory, registered
 
-    assert "hft" in registered() and "hft-lob" in registered()
-    assert get_factory("hft") is not None
-    # vllm-decode now has a registered factory (Stream A task 1); an unknown id
-    # still resolves to None.
+    assert registered() == ["vllm-decode"]
     assert get_factory("vllm-decode") is not None
-    assert get_factory("not-a-workload") is None
+    for name in ("hft", "hft-lob", "edge", "kitti", "nuscenes", "openfold", "alphafold", "af2"):
+        assert get_factory(name) is None, name
+
+
+def test_cli_run_rejects_unknown_workload(tmp_path: Path, capsys):
+    """A workload that no longer exists fails at argument parsing, with the valid
+    names in the message, before anything is built or captured."""
+    from gitm.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["run", "--workload", "hft", "--budget", "1s", "--scratch", str(tmp_path)])
+    assert exc.value.code == 2
+    assert "vllm-decode" in capsys.readouterr().err
+    assert list(tmp_path.rglob("report.md")) == []
 
 
 def test_vllm_decode_factory_returns_wired_runner(monkeypatch):
@@ -462,3 +471,91 @@ def test_vllm_engine_shutdown_keeps_global_state_while_another_engine_is_live(mo
     assert destroyed == []
     baseline.gitm_shutdown_fn(baseline)  # last engine out
     assert destroyed == ["model_parallel", "distributed_env"]
+
+
+def test_autobuild_skipped_without_gpu(monkeypatch):
+    import gitm.tracer._cupti as c
+
+    monkeypatch.setattr(c, "_BUILD_ATTEMPTED", False)
+    monkeypatch.setattr(c.shutil, "which", lambda _name: None)  # no nvidia-smi
+    assert c._maybe_autobuild() is False
+
+
+def test_autobuild_disabled_by_env(monkeypatch):
+    import gitm.tracer._cupti as c
+
+    monkeypatch.setattr(c, "_BUILD_ATTEMPTED", False)
+    monkeypatch.setenv("GITM_AUTOBUILD_CUPTI", "0")
+    assert c._maybe_autobuild() is False
+
+
+def test_vllm_factory_returns_runner_with_live_engine_hooks(monkeypatch):
+    """The vLLM factory must return the decode runner, not just build the engine."""
+    import sys
+    import types
+
+    import gitm.workloads as workloads
+
+    class FakeSamplingParams:
+        def __init__(self, *, max_tokens: int, temperature: float):
+            self.max_tokens = max_tokens
+            self.temperature = temperature
+
+    class FakeLLM:
+        instances = []
+
+        def __init__(self, *, model: str, **kwargs):
+            self.model = model
+            self.kwargs = kwargs
+            self.calls = 0
+            FakeLLM.instances.append(self)
+
+        def generate(self, prompts, params):
+            self.calls += 1
+            return [
+                types.SimpleNamespace(
+                    outputs=[types.SimpleNamespace(token_ids=list(range(params.max_tokens)))]
+                )
+                for _ in prompts
+            ]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm",
+        types.SimpleNamespace(LLM=FakeLLM, SamplingParams=FakeSamplingParams),
+    )
+    monkeypatch.setattr(workloads, "sync_device", lambda: None)
+    monkeypatch.setenv("GITM_VLLM_MODEL", "fake/model")
+    monkeypatch.setenv("GITM_VLLM_PROMPTS", "2")
+    monkeypatch.setenv("GITM_VLLM_MAX_TOKENS", "4")
+    monkeypatch.setenv("GITM_VLLM_GPU_MEM", "0.45")
+
+    runner = workloads.get_factory("vllm-decode")(None)
+
+    assert callable(runner)
+    assert runner.engine is FakeLLM.instances[0]
+    assert callable(runner.engine.gitm_throughput_fn)
+    assert callable(runner.engine.gitm_restart_fn)
+    assert callable(runner.engine.gitm_baseline_restart_fn)
+    assert callable(runner.engine.gitm_shutdown_fn)
+    assert callable(runner.engine.gitm_activate_fn)
+
+    summary = runner()
+    assert summary["generated_tokens"] == 8
+    assert FakeLLM.instances[0].calls == 1
+    assert runner.engine.gitm_throughput_fn(runner.engine) > 0
+    baseline = runner.engine
+    restarted = runner.engine.gitm_restart_fn(runner.engine, {"swap_space": 2})
+    assert restarted.kwargs["gpu_memory_utilization"] == 0.45
+    assert restarted.kwargs["swap_space"] == 2
+
+    restarted.gitm_activate_fn(restarted)
+    assert runner.engine is restarted
+    summary = runner()
+    assert summary["generated_tokens"] == 8
+    assert restarted.calls == 1
+
+    baseline.gitm_shutdown_fn(baseline)
+    assert runner.engine is restarted
+    restarted.gitm_shutdown_fn(restarted)
+    assert runner.engine is None

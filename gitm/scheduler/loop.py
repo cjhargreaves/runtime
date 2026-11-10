@@ -356,9 +356,9 @@ def _final_check_md(final_check: dict[str, Any]) -> str:
 _BUDGET_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd])\s*$")
 
 # Labels whose apply-and-prove branches this loop used to carry (hft, OpenFold,
-# edge). Their factories and applicators still ship, so without this a run under
-# one of them would be accepted and then quietly skip the A/B it used to do.
-# Rejected by name until that code is deleted; this goes with it.
+# edge). Their applicators still ship, so without this a caller's own runner
+# could carry one under these labels and the run would quietly skip the A/B it
+# used to do. Rejected by name until that code is deleted; this goes with it.
 _REMOVED_WORKLOADS = frozenset(
     {"hft", "hft-lob", "openfold", "alphafold", "af2", "edge", "kitti", "nuscenes"})
 

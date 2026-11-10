@@ -29,22 +29,9 @@ def test_requires_collective_and_interconnect():
     assert not ok and "interconnect" in reason
 
 
-def test_unified_library_scopes_by_workload():
-    vllm = {s.name for s in load_library(workload="vllm-decode")}
-    edge = {s.name for s in load_library(workload="kitti")}
-    hft = {s.name for s in load_library(workload="hft")}
-
-    assert "edge_fp16_autocast" in edge
-    assert "hft_top_of_book_fewer_scans" in hft
-    # vLLM run must not see edge/hft levers (cross-workload bug stays fixed)
-    assert "edge_fp16_autocast" not in vllm
-    assert "hft_top_of_book_fewer_scans" not in vllm
-    assert any(s.startswith("kv_cache") or "batched_tokens" in s for s in vllm)
-
-
-def test_full_library_loads_and_validates():
-    # every entry (including the new unified ones) validates against the schema
+def test_library_is_vllm_decode_only():
     specs = load_library()
-    assert len(specs) >= 3
-    names = {s.name for s in specs}
-    assert {"edge_fp16_autocast", "hft_top_of_book_fewer_scans"} <= names
+    assert len(specs) == 22
+    assert all(s.applicability.workloads == ["vllm-decode"] for s in specs)
+    assert {s.name for s in load_library(workload="vllm-decode")} == {s.name for s in specs}
+    assert load_library(workload="kitti") == []

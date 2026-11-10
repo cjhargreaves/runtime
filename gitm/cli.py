@@ -90,6 +90,8 @@ def _at_least_one(flag: str, note: str):
 
 
 def _parser() -> argparse.ArgumentParser:
+    from gitm.workloads import registered
+
     p = argparse.ArgumentParser(
         prog="gitm",
         description="Behavioral compiler and intervention runtime.",
@@ -98,7 +100,7 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd")
 
     run = sub.add_parser("run", help="Run the autonomous optimization loop.")
-    run.add_argument("--workload", required=True, help="Workload identifier, e.g. vllm-decode.")
+    run.add_argument("--workload", required=True, choices=registered(), help="Workload identifier.")
     run.add_argument("--budget", default="24h", help="Wall-clock budget, e.g. 24h.")
     run.add_argument(
         "--rerank", choices=("off", "recapture"), default="off",
@@ -153,25 +155,6 @@ def _parser() -> argparse.ArgumentParser:
         help="Override $GITM_SCRATCH (local ephemeral run dir; datasets stay in S3).",
     )
     run.add_argument("--report", type=Path, default=None, help="Write report markdown here.")
-    # hft-only data-selection flags (mapped onto the GITM_BENCH_* env the
-    # workload factory reads). No-ops for other workloads — using them there errors.
-    run.add_argument("--seed", type=int, default=None, help="hft: dataset seed.")
-    run.add_argument("--stage", type=Path, default=None, help="hft: staged dataset dir.")
-    run.add_argument(
-        "--max-events",
-        type=lambda s: int(s.replace("_", "")),
-        default=None,
-        help="hft: cap events processed (single-frame).",
-    )
-    run.add_argument(
-        "--stream",
-        action="store_true",
-        help="hft: stream the sharded dataset in batches (for data too big for one frame).",
-    )
-    run.add_argument(
-        "--shards-per-batch", type=int, default=None, help="hft: shards per streamed batch."
-    )
-    run.add_argument("--max-shards", type=int, default=None, help="hft: cap shards streamed.")
 
     replay = sub.add_parser("replay", help="Counterfactual replay of an intervention on a trace.")
     replay.add_argument("trace", type=Path, help="Captured trace file.")
@@ -357,8 +340,6 @@ def _parser() -> argparse.ArgumentParser:
                       help="Do not install or replace vLLM/torch.")
     inst.add_argument("--skip-apt", action="store_true",
                       help="Do not install system build dependencies.")
-    inst.add_argument("--with-gpu-extras", action="store_true",
-                      help="Additionally install RAPIDS cuDF and CuPy (HFT harness only).")
 
     analyze = sub.add_parser(
         "analyze",
@@ -421,9 +402,6 @@ def _parse_target(s: str) -> float:
     return float(s)
 
 
-_HFT_WORKLOADS = {"hft", "hft-lob"}
-
-
 def _ask_use_history(n_runs: int, *, timeout_s: float = 60.0, stream: Any = None,
                      tty: bool | None = None) -> bool:
     """Ask whether this run should be scored from what previous runs measured.
@@ -483,33 +461,6 @@ def _resolve_use_history(args: Any) -> bool:
 
     n = runs_with_results(runs_dir(args.scratch))
     return _ask_use_history(n) if n else False
-
-
-def _apply_hft_run_flags(args) -> None:
-    """Map the hft-only run flags onto the ``GITM_BENCH_*`` env the workload
-    factory reads. Errors if they're used with a non-hft workload, where they
-    have no meaning (rather than silently ignoring them)."""
-    import os
-
-    flags = {
-        "GITM_BENCH_SEED": None if args.seed is None else str(args.seed),
-        "GITM_BENCH_STAGE": None if args.stage is None else str(args.stage),
-        "GITM_BENCH_MAX_EVENTS": None if args.max_events is None else str(args.max_events),
-        "GITM_BENCH_SHARDS_PER_BATCH": (
-            None if args.shards_per_batch is None else str(args.shards_per_batch)
-        ),
-        "GITM_BENCH_MAX_SHARDS": None if args.max_shards is None else str(args.max_shards),
-        "GITM_BENCH_STREAM": "1" if args.stream else None,
-    }
-    used = sorted(k for k, v in flags.items() if v is not None)
-    if used and args.workload not in _HFT_WORKLOADS:
-        raise SystemExit(
-            "--seed/--stage/--max-events/--stream/--shards-per-batch/--max-shards apply to "
-            f"--workload hft only (got {args.workload!r})"
-        )
-    for k, v in flags.items():
-        if v is not None:
-            os.environ[k] = v
 
 
 def _run_propose(args) -> int:
@@ -844,7 +795,6 @@ def main(argv: list[str] | None = None) -> int:
         from gitm import optimize
         from gitm.tracer import injection
 
-        _apply_hft_run_flags(args)
         # Here and not in the vLLM factory: this entry point is the `gitm`
         # console script, which a spawned worker can re-import safely. An
         # embedded caller's script may not be, so the factory only warns.
@@ -996,7 +946,7 @@ def main(argv: list[str] | None = None) -> int:
         from gitm.install import main as install_main
 
         argv: list[str] = []
-        for flag in ("dry_run", "skip_stack", "skip_apt", "with_gpu_extras"):
+        for flag in ("dry_run", "skip_stack", "skip_apt"):
             if getattr(args, flag, False):
                 argv.append("--" + flag.replace("_", "-"))
         return install_main(argv)

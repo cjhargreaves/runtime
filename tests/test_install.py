@@ -134,19 +134,12 @@ def test_skip_stack_omits_framework_installation(driver13, no_apt):
     assert "_cupti.build" in joined
 
 
-def test_gpu_extras_are_opt_in(driver13, no_apt):
-    """RAPIDS is required by the HFT harness only; the capture path does not use it."""
-    assert not any("cudf" in " ".join(s.argv) for s in build_plan().steps)
-    assert any("cudf" in " ".join(s.argv) for s in build_plan(with_gpu_extras=True).steps)
-
-
 def test_optional_steps_are_the_ones_that_may_fail(driver13, no_apt):
-    """CUPTI wheels and RAPIDS may already be present or unavailable; neither
-    should abort a run whose purpose is the shim build."""
-    plan = build_plan(with_gpu_extras=True)
+    """CUPTI wheels may already be present or unavailable; that should not
+    abort a run whose purpose is the shim build."""
+    plan = build_plan()
     optional = {s.name for s in plan.steps if s.optional}
     assert "CUPTI" in optional
-    assert "RAPIDS (cuDF, CuPy)" in optional
 
 
 # ── rendering ───────────────────────────────────────────────────────────────

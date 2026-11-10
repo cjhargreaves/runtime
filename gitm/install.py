@@ -100,7 +100,6 @@ def build_plan(
     *,
     skip_apt: bool = False,
     skip_stack: bool = False,
-    with_gpu_extras: bool = False,
 ) -> Plan:
     """Construct the installation plan for this host.
 
@@ -174,23 +173,6 @@ def build_plan(
                 Step(name=f"stack: {pkg}", argv=_pip(*cmd.split()[1:]), rationale=rationale)
             )
 
-    if with_gpu_extras:
-        plan.steps.append(
-            Step(
-                name="RAPIDS (cuDF, CuPy)",
-                argv=_pip(
-                    "install", "-q", "--extra-index-url=https://pypi.nvidia.com",
-                    "cudf-cu12", "cupy-cuda12x",
-                ),
-                rationale=(
-                    "Required by the HFT harness only. Without it that harness falls "
-                    "back to pandas, which is adequate for capture but not for "
-                    "throughput measurement."
-                ),
-                optional=True,
-            )
-        )
-
     plan.steps.append(
         Step(
             name="CUPTI shim",
@@ -258,15 +240,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="Do not install or replace vLLM/torch.")
     ap.add_argument("--skip-apt", action="store_true",
                     help="Do not install system build dependencies.")
-    ap.add_argument("--with-gpu-extras", action="store_true",
-                    help="Additionally install RAPIDS cuDF and CuPy (HFT harness only).")
     args = ap.parse_args(argv)
 
     try:
         plan = build_plan(
             skip_apt=args.skip_apt,
             skip_stack=args.skip_stack,
-            with_gpu_extras=args.with_gpu_extras,
         )
     except RuntimeError as exc:
         print(f"cannot prepare this host: {exc}")

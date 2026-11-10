@@ -563,7 +563,7 @@ def test_candidate_passes_the_existing_gate_and_is_measured():
     [
         (_ctx(hardware="NVIDIA A100-SXM4-80GB"), "hardware"),
         (_ctx(dtype="fp16"), "dtype"),
-        (_ctx(workload="hft-lob"), "workload"),
+        (_ctx(workload="other-workload"), "workload"),
     ],
 )
 def test_candidate_is_rejected_by_the_existing_gate_off_its_scope(ctx, why):

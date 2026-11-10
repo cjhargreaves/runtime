@@ -33,7 +33,7 @@ def _spec(**over) -> InterventionSpec:
 
 def test_gate_workload_mismatch_rejects():
     spec = _spec(applicability={"workloads": ["vllm-decode"]})
-    ok, reason = applicable(spec, GateContext(workload="hft"))
+    ok, reason = applicable(spec, GateContext(workload="other-workload"))
     assert not ok and "workload" in reason
 
 
@@ -147,26 +147,8 @@ def test_predict_graph_on_l4_predicts_slower_than_default_a100():
 
 
 # --------------------------------------------------------------------------- #
-# library + policy: workload filter and gate-driven selection                 #
+# library + policy: gate-driven selection                                     #
 # --------------------------------------------------------------------------- #
-def test_load_library_filters_by_workload():
-    from gitm.kernels.library import load_library
-
-    # The catalog is unified (vLLM + other workloads), so the workload filter is
-    # what keeps a workload from seeing another's levers. Assert the filter, not a
-    # count: every returned lever lists the requested workload, and vLLM serving
-    # knobs never leak into another workload's set.
-    vllm = load_library(workload="vllm-decode")
-    assert len(vllm) > 0
-    assert all("vllm-decode" in s.applicability.workloads for s in vllm)
-    vllm_knobs = {s.knob for s in vllm}
-    assert "max_num_seqs" in vllm_knobs
-
-    hft = load_library(workload="hft")
-    assert all("hft" in s.applicability.workloads for s in hft)
-    assert "max_num_seqs" not in {s.knob for s in hft}  # no vLLM knob leaks in
-
-
 def test_select_interventions_gate_rejects_inapplicable_levers():
     from gitm.agents.policy import Policy, select_interventions
     from gitm.kernels.library import load_library
