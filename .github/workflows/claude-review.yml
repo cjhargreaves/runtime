@@ -1,8 +1,15 @@
 name: Claude Code Review
 
+# Disabled. Every run fails with "Your credit balance is too low to access the
+# Anthropic API" and then passes without reviewing anything (see the
+# `comment is None` branch below), while still billing a runner minute on every
+# PR push. To re-enable, top up the API credits and restore this trigger:
+#
+#   on:
+#     pull_request:
+#       types: [opened, synchronize]
 on:
-  pull_request:
-    types: [opened, synchronize]
+  workflow_dispatch:
 
 jobs:
   review:

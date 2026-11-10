@@ -1,11 +1,11 @@
 name: Tests
 
-# Run the full pytest suite on every PR and on main. No GPU on the runners.
+# Run the pytest suite and ruff on every PR and on main. No GPU on the runners.
 #
 # `push` is scoped to main deliberately. Unscoped, a push to a branch with an
-# open PR fires this workflow twice — once for `push`, once for `pull_request` —
-# and each firing is 4 jobs (3 Python versions + lint). Branch pushes are covered
-# by the `pull_request` event; this keeps post-merge validation on main.
+# open PR fires this workflow twice — once for `push`, once for `pull_request`.
+# Branch pushes are covered by the `pull_request` event; this keeps post-merge
+# validation on main.
 on:
   push:
     branches: [main]
@@ -26,10 +26,17 @@ concurrency:
 jobs:
   pytest:
     runs-on: ubuntu-latest
+    # A full run takes 3-6 minutes. The default limit is 6 hours, so one hung
+    # test (several exercise hangs and process-group kills) would bill hours.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        # PRs test only 3.12, the version the Docker image ships. main also
+        # tests 3.10, the oldest version pyproject.toml supports, so a break on
+        # older Pythons shows up there after merge rather than on the PR. 3.11 is
+        # left out: since June it never failed without 3.10 failing too.
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.10", "3.12"]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -52,18 +59,12 @@ jobs:
       - name: Run pytest
         run: pytest
 
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install ruff
-        run: pip install ruff==0.12.11
-
+      # Lint runs here rather than in its own job: GitHub bills each job rounded
+      # up to a whole minute, so a separate 8-second lint job cost a full minute
+      # on every run. It runs once, on 3.12, and even when pytest failed, so one
+      # run reports both.
       - name: Run ruff
-        run: ruff check .
+        if: ${{ !cancelled() && matrix.python-version == '3.12' }}
+        run: |
+          pip install ruff==0.12.11
+          ruff check .
