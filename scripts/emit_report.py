@@ -1,10 +1,9 @@
 """Emit a verification report — the fingerprint two people compare.
 
 Captures the *deterministic* identity of a run (git SHA, pinned package
-versions, CUDA/GPU, dataset manifest sha256s) plus any benchmark metrics found
-in scratch. Two reports are compared with ``compare_results.py``: the
-deterministic fields must match exactly; performance numbers are checked within
-the benchmark's spread tolerance (and only across the same GPU SKU).
+versions, CUDA/GPU). Two reports are compared with ``compare_results.py``: the
+deterministic fields must match exactly, and a different GPU is flagged because
+performance numbers only compare across the same SKU.
 
     python scripts/emit_report.py --out verify_report.json
 """
@@ -19,8 +18,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-_PKGS = ["pydantic", "jinja2", "PyYAML", "numpy", "statsmodels", "pyarrow",
-         "pandas", "torch", "cudf-cu12", "cupy-cuda12x"]
+_PKGS = ["pydantic", "jinja2", "PyYAML", "numpy", "statsmodels", "pandas", "torch"]
 
 
 def _run(cmd: list[str]) -> str | None:
@@ -58,16 +56,6 @@ def _gpu() -> dict:
     }
 
 
-def _committed_manifests() -> dict:
-    """sha256 of each benchmark's committed manifest.yaml (dataset identity)."""
-    import hashlib
-
-    out = {}
-    for mani in sorted((REPO / "benchmarks").glob("*/manifest.yaml")):
-        out[mani.parent.name] = hashlib.sha256(mani.read_bytes()).hexdigest()[:16]
-    return out
-
-
 def _cupti_shim_built() -> bool:
     try:
         from gitm.tracer._cupti import available
@@ -90,7 +78,6 @@ def build_report() -> dict:
         "packages": _pkg_versions(),
         "gpu": _gpu(),
         "cupti_shim_built": _cupti_shim_built(),
-        "dataset_manifests": _committed_manifests(),
     }
 
 

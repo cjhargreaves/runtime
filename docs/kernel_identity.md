@@ -122,8 +122,8 @@ range_layer: int | None = None
 
 ### 5. Pairing (`gitm/optimizer/deviation.py`, `gitm/optimizer/monitor.py`)
 
-`classify_op` stays as-is (it's still the fallback for unlabeled traces — HFT,
-edge, or any capture without NVTX instrumentation). Both `residuals()` and
+`classify_op` stays as-is (it's still the fallback for unlabeled traces: an
+imported trace, or any capture without NVTX instrumentation). Both `residuals()` and
 `deviating_kernel_indices()` change their op lookup to:
 
 ```python

@@ -118,7 +118,7 @@ recorded **best-effort** — a broken audit sink never blocks the apply. Pass an
 audit only where the applicator mutates a real target; a dry-run leaves it `None`
 so the trail stays free of no-op entries.
 
-In the loop (`gitm/scheduler/loop.py`) the real-apply workload paths
-(hft / openfold / edge) pass an `AuditLog(run_dir / "audit.jsonl")`, so a live A/B
-apply and any rollback land on a durable per-run trail. The `vllm-decode` catalog
-path runs dry (no live engine), so it writes no trail.
+The loop (`gitm/scheduler/loop.py`) passes no audit today: its `vllm-decode`
+path writes no `audit.jsonl`. The workload paths that did (hft / openfold / edge)
+were removed with those workloads; whether the vLLM path should write one is an
+open decision.

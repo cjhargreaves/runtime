@@ -89,8 +89,15 @@ Run an experiment:
 kubectl apply -f deploy/k8s/mi355x-kimi.yaml
 kubectl -n gitm-system wait --for=condition=ready pod -l app=kimi-k25 --timeout=60m
 kubectl -n gitm-system exec -it deploy/kimi-k25-mi355x -c gitm -- \
-    python -m gitm.bench --endpoint http://localhost:8000 ...
+    gitm capture attach --port 8000 --requests 8 --concurrency 2
 ```
+
+The sidecar has no GPU and no engine of its own, so `gitm run` cannot work
+there. `capture attach` resolves the server listening on port 8000, drives it,
+and captures the window from the shards the server writes to the shared
+`/scratch`. The checked procedure is in
+[`kimi_mi355x_collector_bringup.md`](kimi_mi355x_collector_bringup.md), on the
+vLLM unit `deploy/k8s/mi355x-kimi-loop.yaml` that superseded this one.
 
 Speculative decode: the manifest enables Kimi's MTP head through SGLang's
 NextN-style flags. The streamed `avg_decoded_tokens_per_iter` is the live
@@ -109,6 +116,3 @@ draft rate the decode experiments measure.
 * In-process (non-injected) capture has no AMD backend; `capture()` degrades to
   a well-formed no-op outside injection. Injection is the only mode that sees a
   serving engine's children anyway, so this costs nothing for the experiments.
-* `gitm bench profile` on AMD shells out to legacy `rocprof` CSV stats
-  (`gitm/bench/profile.py`); on a ROCm 7 box prefer the injected tracer, and
-  treat that CLI path as due for a `rocprofv3` migration.

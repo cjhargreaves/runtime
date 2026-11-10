@@ -80,6 +80,11 @@ swept entries (`sweep_expansion`):
 - Net: 25 scoped entries + 10 − 2 = 33 in-scope candidates, plus 3 out-of-scope
   edge/HFT entries = 36.
 
+These counts are the recorded artifact's. The library has since lost three
+`vllm-decode` levers (#239) and the three edge/HFT entries (#265), and holds 22
+entries today, all scoped to `vllm-decode`. The artifact has not been
+regenerated.
+
 Swept knobs are also why candidates and bits diverge. A knob with *n* candidate
 values costs *n* candidates but only ⌈log₂(n+1)⌉ bits (the +1 is "leave unchanged").
 The raw pool is 36 candidates over 28 knobs, which is **32 bits**: four 3-point knobs

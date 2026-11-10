@@ -175,7 +175,7 @@ spec:
           image: REGISTRY/gitm-rocm@sha256:REPLACE_WITH_DIGEST
           # The harness idles; runs are launched by hand (or by a Job) with:
           #   kubectl exec -it deploy/kimi-k25-mi355x -c gitm -- \
-          #     python -m gitm.bench ... --endpoint http://localhost:8000
+          #     gitm capture attach --port 8000 --requests 8 --concurrency 2
           # capture() arms/merges against the same /scratch the server writes.
           command: ["sleep", "infinity"]
           env:

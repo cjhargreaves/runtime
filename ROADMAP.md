@@ -21,8 +21,6 @@ and the live engine applicator) are the next builds.
 - Rollback-gated apply: snapshot, apply, measure, keep-or-restore. No lever can
   leave a workload worse than its baseline.
 - Provenance report: claim to evidence to intervention to delta.
-- Benchmarks: HFT order-book (cuDF), AlphaFold2 inference, and KITTI 3D
-  detection, each with a baseline and an output-verified optimization.
 
 ## v0 today, being hardened
 
@@ -52,20 +50,10 @@ and the live engine applicator) are the next builds.
   Kubernetes (as an operator) and Slurm (as a job wrapper) are sequenced; the
   per-job execution contract is the same across all three.
 
-## Workload coverage and the non-LLM story
+## Workload coverage
 
 The automated intervention library targets vLLM decode serving today. Every
 lever in the library is a vLLM engine knob with a cited source.
-
-The HFT, biotech, and edge benchmarks are hand-authored, output-verified
-optimizations. They validate the method (predict, attribute, apply behind a
-correctness gate, report provenance) on non-LLM workloads, and the HFT case is a
-real kernel-level win (four grouped scans reduced to two, proven output-identical
-before it is kept). They are bespoke proofs of the method, not output of the
-automated library. Generalizing the library to non-vLLM workloads, which means a
-workload-typed lever set plus the attribution-to-lever mapping for those domains,
-is on the roadmap. Until then the honest framing is: automated optimization is
-vLLM-serving today, and the non-LLM results are method validation done by hand.
 
 ## A note on claims
 

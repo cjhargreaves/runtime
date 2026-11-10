@@ -62,7 +62,7 @@ jobs:
                   "role": "user",
                   "content": (
                       "You are reviewing a GPU compute / ML benchmarking repo "
-                      "(Python, CUDA, CuPy, PyTorch, OpenPCDet, bash). "
+                      "(Python, CUDA, PyTorch, vLLM, bash). "
                       "Review this diff and give concise feedback. Use these sections "
                       "(skip any with nothing to report):\n\n"
                       "**🐛 Bugs** — logic errors, off-by-ones, wrong assumptions\n"
