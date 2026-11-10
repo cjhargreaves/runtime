@@ -36,9 +36,8 @@ vllm = ["vllm>=0.23.0"]
 # the CUPTI/runtime wheels the tracer shim links + NVML telemetry + the Parquet
 # generator deps. cuDF/CuPy resolve from NVIDIA's index, so install with:
 #   pip install --extra-index-url https://pypi.nvidia.com "gitm-labs[gpu]"
-# Then `gitm run --workload hft-lob` auto-builds the shim and stages a smoke
-# dataset on first run. Linux-only wheels are markered so non-Linux installs
-# (e.g. a mac dev box) skip them rather than fail to resolve.
+# Linux-only wheels are markered so non-Linux installs (e.g. a mac dev box)
+# skip them rather than fail to resolve.
 gpu = [
     "cudf-cu12>=24.0; platform_system=='Linux'",
     "cupy-cuda12x>=13.0; platform_system=='Linux'",

@@ -98,11 +98,11 @@ def test_runner_workload_id_does_not_override_explicit_workload(tmp_path, captur
     from gitm import optimize
 
     optimize(
-        workload="hft", budget="1s", scratch=str(tmp_path),
+        workload="explicit-label", budget="1s", scratch=str(tmp_path),
         workload_runner=_Runner("custom-workload"),
     )
 
-    assert captured_workload_id["workload_id"] == "hft"
+    assert captured_workload_id["workload_id"] == "explicit-label"
 
 
 def test_runner_workload_id_none_falls_back_to_default(tmp_path, captured_workload_id):
@@ -183,7 +183,7 @@ def test_runner_runs_inside_capture_and_produces_real_trace(tmp_path: Path, monk
     from gitm import optimize
 
     result = optimize(
-        workload="hft", budget="1s", target=0.15, scratch=str(tmp_path), workload_runner=runner
+        workload="vllm-decode", budget="1s", target=0.15, scratch=str(tmp_path), workload_runner=runner
     )
     summary = result["summary"]
 
@@ -193,15 +193,6 @@ def test_runner_runs_inside_capture_and_produces_real_trace(tmp_path: Path, monk
     assert summary["fingerprint"].startswith("nvidia:")
     assert summary["fingerprint"] != f"nvidia:{EMPTY_DIGEST}"
     assert Path(summary["report_path"]).exists()
-
-
-_VLLM_KNOBS = (
-    "max_num_batched_tokens",
-    "gpu_memory_utilization",
-    "max_num_seqs",
-    "scheduling_policy",
-    "swap_space",
-)
 
 
 def _fake_capture_with_kernels(prefix: str):
@@ -216,26 +207,81 @@ def _fake_capture_with_kernels(prefix: str):
     return fake_capture
 
 
-def test_non_vllm_workload_emits_measurement_not_vllm_claims(tmp_path: Path, monkeypatch):
-    """HFT (no intervention library) must report real kernels, never vLLM knobs."""
+def test_unknown_workload_without_runner_is_rejected_before_capture(tmp_path: Path):
+    """A workload nobody registered, with no runner supplied, fails at the top of
+    the loop: nothing is captured, no run directory is written."""
+    from gitm import optimize
+
+    with pytest.raises(ValueError, match="no-such-workload"):
+        optimize(workload="no-such-workload", budget="1s", scratch=str(tmp_path))
+
+    assert list(tmp_path.rglob("report.md")) == []
+    assert list(tmp_path.glob("runs/*")) == []
+
+
+_REMOVED = ["hft", "hft-lob", "openfold", "alphafold", "af2", "edge", "kitti", "nuscenes"]
+
+
+@pytest.mark.parametrize("label", _REMOVED)
+def test_removed_workloads_are_rejected_before_capture(tmp_path: Path, label: str):
+    """The loop used to prove a curated lever under these labels. Their
+    factories are still registered, so the registry check alone would accept
+    them and the run would finish without that A/B; it must refuse instead."""
+    from gitm import optimize
+
+    with pytest.raises(ValueError, match="no longer run by the loop"):
+        optimize(workload=label, budget="1s", scratch=str(tmp_path))
+
+    assert list(tmp_path.glob("runs/*")) == []
+
+
+@pytest.mark.parametrize("label", _REMOVED)
+def test_removed_workloads_are_rejected_with_a_supplied_runner_too(tmp_path: Path, label: str):
+    """A caller's own runner does not get the label past the check, whether the
+    label is passed or is the runner's own ``workload_id``."""
+    from gitm import optimize
+
+    with pytest.raises(ValueError, match="no longer run by the loop"):
+        optimize(workload=label, budget="1s", scratch=str(tmp_path), workload_runner=_Runner())
+    with pytest.raises(ValueError, match="no longer run by the loop"):
+        optimize(budget="1s", scratch=str(tmp_path), workload_runner=_Runner(label))
+
+    assert list(tmp_path.glob("runs/*")) == []
+
+
+def test_supplied_runner_may_carry_any_label(tmp_path: Path, monkeypatch):
+    """An embedded caller's own runner is not checked against the registry; the
+    run completes on the catalogue path under the caller's label. No lever is
+    offered to a label the catalogue does not name, so nothing is claimed."""
     import gitm.scheduler.loop as loop
 
-    monkeypatch.setattr(loop, "capture", _fake_capture_with_kernels("cudf_groupby_scan"))
+    monkeypatch.setattr(loop, "capture", _fake_capture_with_kernels("paged_attention"))
     monkeypatch.setattr(loop, "sync_device", lambda: None)
 
     from gitm import optimize
 
     result = optimize(
-        workload="hft-lob", budget="1s", scratch=str(tmp_path), workload_runner=lambda: {"events": 1}
+        workload="custom-workload", budget="1s", scratch=str(tmp_path),
+        workload_runner=lambda: {},
     )
-    summary, md = result["summary"], result["report_md"]
+    s = result["summary"]
+    assert s["status"] == "ok"
+    assert s["mode"] == "intervention"
+    assert s["workload"] == "custom-workload"
+    assert s["n_claims"] == 0
 
-    assert summary["status"] == "ok"
-    assert summary["mode"] == "measurement"
-    assert summary["n_claims"] == 0
-    assert "Measurement run" in md
-    for knob in _VLLM_KNOBS:
-        assert knob not in md, f"measurement report must not contain vLLM knob {knob!r}"
+
+def test_no_data_run_still_writes_skipped_levers(tmp_path: Path, without_vllm):
+    """The exclusion file is promised on every path, no-data included."""
+    import json
+
+    from gitm import optimize
+
+    result = optimize(workload="vllm-decode", budget="1s", scratch=str(tmp_path),
+                      skip_levers=["kv_cache_dtype_fp8"])
+    assert result["summary"]["status"] == "no_data"
+    record = json.loads((Path(result["run_dir"]) / "skipped_levers.json").read_text())
+    assert record == {"patterns": ["kv_cache_dtype_fp8"], "excluded": []}
 
 
 def test_vllm_workload_still_uses_intervention_path(tmp_path: Path, monkeypatch):

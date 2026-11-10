@@ -75,7 +75,7 @@ INJECT_LIB="$(python -c 'from gitm.tracer.injection import lib_path; print(lib_p
 
 echo "==> done."
 echo "    Smoke check : ./scripts/verify_infra.sh"
-echo "    Real run    : gitm run --workload hft-lob   # auto-stages a smoke dataset"
+echo "    Real run    : gitm run --workload vllm-decode"
 echo "    Full driver : gitm-run-workload --workload hft --seed 42 --stage \$GITM_BENCH_STAGE"
 echo
 echo "    Tracing vLLM (or anything that runs CUDA in a CHILD process):"

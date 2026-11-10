@@ -108,7 +108,7 @@ python -m gitm.benchmarks.hft.generate --events 1_000_000_000 --seed 42 --out ./
 gitm-run-workload --workload hft --optimize --seed 42 --stage ./hft_1b_seed42 --max-events 400_000_000
 ```
 
-The KITTI batch sweep:
+The KITTI batch sweep was produced with the command below. `gitm run` no longer accepts the curated workloads, so it needs a checkout from before that change:
 
 ```sh
 for B in 1 2 4 8 16 32 64 128 256 512; do

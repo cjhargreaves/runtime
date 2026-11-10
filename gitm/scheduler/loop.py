@@ -77,12 +77,6 @@ from gitm.optimizer.degradation import (
 from gitm.optimizer.deviation import deviation_summary, deviation_trace, write_deviation_jsonl
 from gitm.optimizer.dr import attribute_dr
 from gitm.optimizer.history import load_history
-from gitm.optimizer.measure import (
-    MEASURE_LIMITATIONS,
-    measure_trace,
-    measurement_claims,
-    measurement_summary,
-)
 from gitm.optimizer.monitor import (
     LIMITATIONS,
     check_invariants,
@@ -113,11 +107,11 @@ from gitm.planner.moe_graph import (
     predict_moe_graph,
     spec_from_hf_config,
 )
-from gitm.safety.audit import AuditLog, _write_report
+from gitm.safety.audit import _write_report
 from gitm.tracer import injection
 from gitm.tracer.capture import capture
 from gitm.tracer.vllm_stats import sample_scheduler_stats, summarize_requests
-from gitm.workloads import WorkloadRunner, get_factory, sync_device
+from gitm.workloads import WorkloadRunner, get_factory, registered, sync_device
 
 #: The keep threshold before a run has any A/A sample of its own. Conservative:
 #: until the run has measured its noise, a gain has to be clearly outside the
@@ -361,25 +355,12 @@ def _final_check_md(final_check: dict[str, Any]) -> str:
 
 _BUDGET_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd])\s*$")
 
-# Workloads the predicted graph + intervention library actually model. Anything
-# else gets a measurement-only report (see _measurement_result) rather than
-# vLLM-specific intervention claims that wouldn't apply.
-_LIBRARY_WORKLOADS = {"vllm-decode"}
-
-# Workloads with a real, output-verified intervention applied through the
-# rollback gate (not the vLLM library). Their runner carries an ``.applicator``
-# (see gitm.workloads) so the loop can observe → attribute → select → apply →
-# prove with a *measured* delta instead of a measurement-only report.
-_HFT_INTERVENTION_WORKLOADS = {"hft", "hft-lob"}
-
-# OpenFold/AF2 has a real, plDDT-gated intervention (bf16 inference) applied
-# through the same rollback gate. Its runner carries an ``.applicator``.
-_OPENFOLD_INTERVENTION_WORKLOADS = {"openfold", "alphafold", "af2"}
-
-# Edge (3D LiDAR detection) has a real, detection-equivalence-gated intervention
-# (fp16 autocast inference) applied through the same rollback gate. Its runner
-# carries an ``.applicator``.
-_EDGE_INTERVENTION_WORKLOADS = {"edge", "kitti", "nuscenes"}
+# Labels whose apply-and-prove branches this loop used to carry (hft, OpenFold,
+# edge). Their factories and applicators still ship, so without this a run under
+# one of them would be accepted and then quietly skip the A/B it used to do.
+# Rejected by name until that code is deleted; this goes with it.
+_REMOVED_WORKLOADS = frozenset(
+    {"hft", "hft-lob", "openfold", "alphafold", "af2", "edge", "kitti", "nuscenes"})
 
 
 def _parse_budget_s(budget: str) -> float:
@@ -950,37 +931,6 @@ def _ar_target_residual(ar_run: AutoresearchRun, fallback: float | None = None) 
     return _clamp_pct(ar_run.target.residual) if ar_run.target is not None else fallback
 
 
-# Shared by the HFT, OpenFold and edge intervention results, which all measure
-# the captured trace with measure_trace and prove the lever with their own A/B.
-
-def _intervention_evidence(mres: Any, ab_proof: str) -> str:
-    """Claim evidence: the Granger status and stream concurrency, or which A/B
-    proved the intervention when no trace was captured."""
-    if not mres.n_kernels:
-        return f"no CUPTI trace captured on this box; intervention proven by the {ab_proof}"
-    return (
-        f"{granger_evidence(mres.granger, pairs_in='apply_result.json')}; "
-        f"serialized-concurrency={mres.serialized_text} over {mres.n_kernels} kernels"
-    )
-
-
-def _intervention_residual(mres: Any) -> dict[str, Any]:
-    """The claim's stream-concurrency residual, or why there is none."""
-    value = mres.serialized_measured
-    return {"residual_value": value,
-            "residual_note": None if value is not None else "fewer than 2 kernels captured"}
-
-
-def _intervention_record(mres: Any) -> dict[str, Any]:
-    """The measurement fields every apply_result.json carries."""
-    return {
-        "serialized_concurrency_fraction": mres.serialized_measured,
-        "families": mres.families,
-        "granger": mres.granger.summary(),
-        "limitations": list(MEASURE_LIMITATIONS),
-    }
-
-
 def _ab_evidence(
     ab: Any, rolled_back: bool, measured_under: Iterable[Any], *, restore_failed: bool = False,
 ) -> str:
@@ -1206,6 +1156,23 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         # budget without the thing it asked for, and say nothing.
         raise ValueError(
             f"rerank must be one of {RERANK_MODES}, got {cfg.rerank!r}")
+    # A supplied runner's own label counts as well: with no ``cfg.workload`` it
+    # replaces the default further down, after the run directory exists.
+    _runner_label = (getattr(cfg.workload_runner, "workload_id", None)
+                     if cfg.workload is None else None)
+    _removed = next((w for w in (workload, _runner_label)
+                     if isinstance(w, str) and w in _REMOVED_WORKLOADS), None)
+    if _removed is not None:
+        # Whether or not a runner was supplied: the curated A/B ran under these
+        # labels for either, and neither gets it any more.
+        raise ValueError(
+            f"workload {_removed!r} is no longer run by the loop: its curated "
+            "apply-and-prove branch was removed")
+    if cfg.workload_runner is None and workload not in registered():
+        # Checked before the health check and the capture: a typo'd workload
+        # would otherwise spend the run measuring nothing. A registry lookup
+        # only; nothing is built until after the health check.
+        raise ValueError(f"workload must be one of {registered()}, got {workload!r}")
     # GITM_TOP_N: how many ranked rows the run may try. A lever with a value grid
     # takes one row per step, so at the default 5 a single sweep can fill the list.
     # Checked here rather than at ranking, which comes after the opening trace: a
@@ -1270,14 +1237,10 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
     runner = cfg.workload_runner
     runner_error: str | None = None
     if runner is None:
-        factory = get_factory(workload)
-        if factory is not None:
-            try:
-                runner = factory(cfg)
-            except Exception as exc:  # missing deps/data on this box — degrade, don't crash
-                runner_error = f"workload runner unavailable for {workload!r}: {exc}"
-        else:
-            runner_error = f"no workload runner registered for {workload!r}"
+        try:
+            runner = get_factory(workload)(cfg)
+        except Exception as exc:  # missing deps on this box — degrade, don't crash
+            runner_error = f"workload runner unavailable for {workload!r}: {exc}"
 
     # If the workload built a live engine (e.g. vLLM), expose it so the
     # scheduler-stats sampler AND the Phase-4 live A/B can drive it. The runner
@@ -1382,10 +1345,8 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         )
     )
 
-    # Parsed here, above the curated-intervention branches below, because each of
-    # those *returns*. Parsing it at the catalogue instead left hft, openfold and
-    # edge applying the very lever the operator excluded, which is worse than the
-    # flag not existing: it was asked for and silently ignored.
+    # Parsed ahead of the empty-trace guard, because the no-data return writes
+    # skipped_levers.json too (see the early _write_skips() below).
     _skips = parse_skips([*cfg.skip_levers, os.environ.get("GITM_SKIP_LEVERS") or ""])
     _excluded: list[dict[str, str]] = []
 
@@ -1412,121 +1373,10 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         (run_dir / "skipped_levers.json").write_text(
             json.dumps({"patterns": list(_skips), "excluded": _excluded}, indent=2))
 
-    def _with_skips(result: dict[str, Any]) -> dict[str, Any]:
-        """Put the exclusion count in a curated path's summary too.
-
-        The curated results are built by their own functions and returned
-        straight out, so without this an operator comparing two run summaries
-        sees the count on a catalogue run and nothing on an hft one — and has to
-        open the run directory to find out whether anything was held back.
-        """
-        summary = result.get("summary")
-        if isinstance(summary, dict):
-            summary["n_skipped_levers"] = len(_excluded)
-        return result
-
-    def _curated_skipped(spec_fn: Any, source: str) -> bool:
-        """Whether the one curated lever on this workload was excluded.
-
-        Read through a factory because each lives behind a lazy import in its own
-        result function, and importing all three eagerly would pull three
-        benchmark stacks into every run.
-        """
-        if not _skips:
-            return False
-        try:
-            spec = spec_fn()
-        except Exception:  # noqa: BLE001 - an unimportable benchmark is not a skip
-            return False
-        if _record_skip(spec, source) is None:
-            return False
-        _write_skips()
-        return True
-
-    # Written before the curated branches, each of which returns: the file is
-    # promised whether or not anything was excluded, and an empty list is the
-    # evidence that nothing was held back. Rewritten later as exclusions are
-    # recorded.
+    # Written now, ahead of the empty-trace guard below: the file is promised on
+    # every path, the no-data return included, and an empty list is the evidence
+    # that nothing was held back. Rewritten as exclusions are recorded.
     _write_skips()
-
-    # HFT carries a real, output-verified intervention on its runner. Apply+prove
-    # it through the rollback gate — the A/B runs on the active backend, so the
-    # delta is measured even on a box without CUPTI. (Runs before the empty-trace
-    # guard for that reason; attribution below is included only if kernels exist.)
-    if workload in _HFT_INTERVENTION_WORKLOADS:
-        applicator = getattr(runner, "applicator", None)
-
-        def _hft_spec():
-            from gitm.benchmarks.hft.optimize import hft_intervention_spec
-
-            return hft_intervention_spec()
-
-        if applicator is not None and not _curated_skipped(_hft_spec, "hft"):
-            return _with_skips(_hft_intervention_result(
-                degradations=degradations,
-                run_dir=run_dir,
-                run_id=run_id,
-                workload=workload,
-                trace=trace,
-                qual=qual,
-                applicator=applicator,
-                started_ns=started_ns,
-                trace_path=trace_path,
-            ))
-
-    # OpenFold/AF2 carries the bf16 intervention on its runner. Same pattern as
-    # HFT: apply+prove through the rollback gate (measure() runs the fp32-vs-bf16
-    # A/B, gated on plDDT-equivalence). Before the empty-trace guard so the A/B
-    # still runs on a box without CUPTI; attribution is included if kernels exist.
-    if workload in _OPENFOLD_INTERVENTION_WORKLOADS:
-        applicator = getattr(runner, "applicator", None)
-
-        def _openfold_spec():
-            from benchmarks.biotech.optimize import openfold_intervention_spec
-
-            return openfold_intervention_spec()
-
-        if applicator is not None and not _curated_skipped(_openfold_spec, "openfold"):
-            return _with_skips(_openfold_intervention_result(
-                degradations=degradations,
-                run_dir=run_dir,
-                run_id=run_id,
-                workload=workload,
-                trace=trace,
-                qual=qual,
-                applicator=applicator,
-                started_ns=started_ns,
-                trace_path=trace_path,
-            ))
-
-    # Edge (kitti/nuscenes) carries the fp16 intervention on its runner. Same
-    # pattern as HFT/AF2: apply+prove through the rollback gate (measure() runs
-    # the fp32-vs-fp16 A/B, gated on detection-equivalence). Before the empty-
-    # trace guard so the A/B still runs on a box without CUPTI.
-    if workload in _EDGE_INTERVENTION_WORKLOADS:
-        applicator = getattr(runner, "applicator", None)
-
-        def _edge_spec():
-            from gitm.benchmarks.edge.optimize import edge_intervention_spec
-
-            # The same resolution _edge_intervention_result makes. Checking the
-            # module default instead meant the guard and the run disagreed about
-            # which lever this is: excluding the applicator's own lever did not
-            # stop it, and excluding the default one stopped a lever nobody named.
-            return getattr(applicator, "spec", None) or edge_intervention_spec()
-
-        if applicator is not None and not _curated_skipped(_edge_spec, "edge"):
-            return _with_skips(_edge_intervention_result(
-                degradations=degradations,
-                run_dir=run_dir,
-                run_id=run_id,
-                workload=workload,
-                trace=trace,
-                qual=qual,
-                applicator=applicator,
-                started_ns=started_ns,
-                trace_path=trace_path,
-            ))
 
     # Guard: if the tracer captured nothing (no GPU/shim, or the workload never
     # ran), do NOT proceed to attribution + emit claims — that fabricates a
@@ -1552,22 +1402,6 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
             started_ns=started_ns,
             trace_path=trace_path,
             diagnostic=diagnostic,
-        )
-
-    # The predicted graph + intervention library model vLLM decode specifically.
-    # For any other workload, pairing the real trace with that transformer graph
-    # produces vLLM serving-knob "claims" that don't apply. Instead, emit an
-    # honest measurement report computed from the actual captured kernels.
-    if workload not in _LIBRARY_WORKLOADS:
-        return _measurement_result(
-            degradations=degradations,
-            run_dir=run_dir,
-            run_id=run_id,
-            workload=workload,
-            trace=trace,
-            qual=qual,
-            started_ns=started_ns,
-            trace_path=trace_path,
         )
 
     # Predict against the model that ACTUALLY ran (read from the live engine) with
@@ -2730,455 +2564,6 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         # Where the run started against where it ended, as one A/B.
         "final_check": final_check,
         "scheduler_stats": asdict(sched_summary) if sched_stats.samples else None,
-        "report_path": str(run_dir / "report.md"),
-    }
-    return {"summary": summary, "report_md": report_md, "run_dir": str(run_dir)}
-
-
-def _measurement_result(
-    *,
-    degradations: DegradationLog | None = None,
-    run_dir: Path,
-    run_id: str,
-    workload: str,
-    trace: Any,
-    qual: Any,
-    started_ns: int,
-    trace_path: Path,
-) -> dict[str, Any]:
-    """Honest measurement report for a workload with no intervention library.
-
-    Computes residuals/attribution from the *actual* captured kernels and emits
-    observations (not optimization claims) — so an HFT or edge run describes its
-    real cuDF/CUB kernels instead of fabricating vLLM serving-knob claims.
-    """
-    result = measure_trace(trace)
-    claims = measurement_claims(result)
-
-    (run_dir / "measurement.json").write_text(
-        json.dumps(
-            {
-                "n_kernels": result.n_kernels,
-                "n_memcpy": result.n_memcpy,
-                "serialized_concurrency_fraction": result.serialized_measured,
-                "n_violations": len(result.violations),
-                "families": result.families,
-                "granger": result.granger.summary(),
-                "limitations": list(MEASURE_LIMITATIONS),
-                "top_hypotheses": [
-                    {"cause": h.cause_op, "effect": h.effect_op, "p_value": h.p_value}
-                    for h in result.top_hypotheses
-                ],
-            },
-            indent=2,
-        )
-    )
-
-    provenance = build_provenance(
-        degradations=degradations,
-        workload_id=workload,
-        fingerprint=qual.fingerprint,
-        run_id=run_id,
-        started_at_ns=started_ns,
-        trace_path=str(trace_path),
-    )
-    report_md = write_report(
-        claims=claims,
-        provenance=provenance,
-        qualification_diagnostic=(
-            "Measurement-only run: the runtime observed the workload and reports "
-            "its real kernels. No intervention library applies to this workload."
-        ),
-        summary=measurement_summary(workload, result),
-    )
-    _write_report(run_dir, report_md)
-
-    summary = {
-        "run_id": run_id,
-        "workload": workload,
-        "status": "ok",
-        "mode": "measurement",
-        "fingerprint": qual.fingerprint,
-        "commit": False,
-        "floor": qual.floor,
-        "n_observations": len(claims),
-        "n_claims": 0,
-        "n_rolled_back": 0,
-        "n_rejected": 0,
-        "report_path": str(run_dir / "report.md"),
-    }
-    return {"summary": summary, "report_md": report_md, "run_dir": str(run_dir)}
-
-
-def _hft_intervention_result(
-    *,
-    degradations: DegradationLog | None = None,
-    run_dir: Path,
-    run_id: str,
-    workload: str,
-    trace: Any,
-    qual: Any,
-    applicator: Any,
-    started_ns: int,
-    trace_path: Path,
-) -> dict[str, Any]:
-    """Full observe → attribute → select → apply → prove for HFT.
-
-    Reuses the real pieces: attribution from the captured kernels
-    (:func:`measure_trace`), the curated lever (:func:`hft_intervention_spec`)
-    ranked by counterfactual replay (:func:`predict_delta`), and the rollback
-    gate (:func:`apply_intervention`) whose measure runs the output-verified A/B.
-    The claim's ``measured_delta`` is the A/B speedup — a real number, gated on
-    byte-identical output, so a wrong or slower candidate is rolled back.
-    """
-    from gitm.benchmarks.hft.optimize import hft_intervention_spec
-    from gitm.optimizer.apply import apply_intervention
-    from gitm.optimizer.replay import predict_delta
-
-    # Attribute: residuals → invariants → Granger over the actual kernels. Empty
-    # when no CUPTI trace was captured (CPU box) — the apply+prove still runs.
-    mres = measure_trace(trace)
-
-    # Select: the one curated HFT lever, ranked by predicted delta on this trace.
-    spec = hft_intervention_spec()
-    predicted = predict_delta(trace, spec) if trace.kernels() else spec.expected_delta_mean
-    (run_dir / "ranked_candidates.json").write_text(
-        json.dumps(
-            [{"name": spec.name, "predicted_delta": predicted, "rejected_reason": None}],
-            indent=2,
-        )
-    )
-
-    # Apply behind the rollback gate — measure() runs the verified baseline-vs-
-    # candidate A/B and returns the signed speedup (raises → rollback if output
-    # diverges; negative delta → rollback if slower).
-    apply_res = apply_intervention(
-        spec, applicator, min_keep_delta=0.0, audit=AuditLog(run_dir / "audit.jsonl")
-    )
-    ab = applicator.last_result
-
-    # Prove: one claim carrying the measured delta, gated on identical output.
-    evidence = _intervention_evidence(mres, "on-backend baseline-vs-candidate A/B")
-
-    claims: list[Claim] = []
-    rolled_back: list[str] = []
-    if ab is not None:
-        claims.append(
-            Claim(
-                summary=spec.summary,
-                residual_invariant="stream_concurrency",
-                **_intervention_residual(mres),
-                causal_evidence=evidence,
-                intervention_name=spec.name,
-                predicted_delta=predicted,
-                measured_delta=(ab.speedup - 1.0) if ab.identical else None,
-                rolled_back=apply_res.rolled_back,
-            )
-        )
-        if apply_res.rolled_back:
-            rolled_back.append(spec.name)
-
-    (run_dir / "apply_result.json").write_text(
-        json.dumps(
-            {
-                "intervention": spec.name,
-                "applied": apply_res.applied,
-                "rolled_back": apply_res.rolled_back,
-                "measured_delta": apply_res.measured_delta,
-                "error": apply_res.error,
-                "identical_output": getattr(ab, "identical", None),
-                "kept": getattr(ab, "kept", None),
-                "verdict": getattr(ab, "verdict", None),
-                "baseline_events_per_second": getattr(ab, "baseline_eps", None),
-                "candidate_events_per_second": getattr(ab, "candidate_eps", None),
-                "speedup": getattr(ab, "speedup", None),
-                **_intervention_record(mres),
-            },
-            indent=2,
-        )
-    )
-
-    provenance = build_provenance(
-        degradations=degradations,
-        workload_id=workload,
-        fingerprint=qual.fingerprint,
-        run_id=run_id,
-        started_at_ns=started_ns,
-        trace_path=str(trace_path),
-    )
-    provenance.rolled_back = rolled_back
-    verdict = getattr(ab, "verdict", "no A/B result")
-    report_md = write_report(
-        claims=claims,
-        provenance=provenance,
-        qualification_diagnostic=qual.diagnostic,
-        summary=(
-            f"HFT intervention {spec.name!r}: {verdict}. "
-            f"{mres.n_kernels:,} kernels observed, serialized-concurrency="
-            f"{mres.serialized_text}."
-        ),
-    )
-    _write_report(run_dir, report_md)
-
-    summary = {
-        "run_id": run_id,
-        "workload": workload,
-        "status": "ok",
-        "mode": "intervention",
-        "fingerprint": qual.fingerprint,
-        "commit": qual.commit,
-        "floor": qual.floor,
-        "n_claims": len(claims),
-        "n_rolled_back": len(rolled_back),
-        "n_rejected": 0,
-        "speedup": getattr(ab, "speedup", None),
-        "kept": getattr(ab, "kept", None),
-        "report_path": str(run_dir / "report.md"),
-    }
-    return {"summary": summary, "report_md": report_md, "run_dir": str(run_dir)}
-
-
-def _openfold_intervention_result(
-    *,
-    degradations: DegradationLog | None = None,
-    run_dir: Path,
-    run_id: str,
-    workload: str,
-    trace: Any,
-    qual: Any,
-    applicator: Any,
-    started_ns: int,
-    trace_path: Path,
-) -> dict[str, Any]:
-    """Full observe → attribute → select → apply → prove for AF2 (OpenFold).
-
-    Mirrors :func:`_hft_intervention_result` but the gate is plDDT-equivalence,
-    not byte-identical output: the applicator's measure() runs the fp32-vs-bf16
-    A/B and keeps bf16 only if median plDDT stays within tolerance AND it is
-    faster, else rolls back to fp32. The claim's ``measured_delta`` is the
-    measured speedup, so a quality regression is never reported as a win.
-    """
-    from benchmarks.biotech.optimize import openfold_intervention_spec
-    from gitm.optimizer.apply import apply_intervention
-    from gitm.optimizer.replay import predict_delta
-
-    mres = measure_trace(trace)
-
-    spec = openfold_intervention_spec()
-    predicted = predict_delta(trace, spec) if trace.kernels() else spec.expected_delta_mean
-    (run_dir / "ranked_candidates.json").write_text(
-        json.dumps(
-            [{"name": spec.name, "predicted_delta": predicted, "rejected_reason": None}],
-            indent=2,
-        )
-    )
-
-    apply_res = apply_intervention(
-        spec, applicator, min_keep_delta=0.0, audit=AuditLog(run_dir / "audit.jsonl")
-    )
-    ab = applicator.last_result  # AF2ABResult
-
-    evidence = _intervention_evidence(mres, "on-backend fp32-vs-bf16 A/B")
-
-    claims: list[Claim] = []
-    rolled_back: list[str] = []
-    if ab is not None:
-        claims.append(
-            Claim(
-                summary=spec.summary,
-                residual_invariant="stream_concurrency",
-                **_intervention_residual(mres),
-                causal_evidence=evidence,
-                intervention_name=spec.name,
-                # plDDT-equivalence is the AF2 correctness gate (vs byte-identical).
-                measured_delta=(ab.speedup - 1.0) if ab.equivalent else None,
-                predicted_delta=predicted,
-                rolled_back=apply_res.rolled_back,
-            )
-        )
-        if apply_res.rolled_back:
-            rolled_back.append(spec.name)
-
-    (run_dir / "apply_result.json").write_text(
-        json.dumps(
-            {
-                "intervention": spec.name,
-                "applied": apply_res.applied,
-                "rolled_back": apply_res.rolled_back,
-                "measured_delta": apply_res.measured_delta,
-                "error": apply_res.error,
-                "plddt_equivalent": getattr(ab, "equivalent", None),
-                "plddt_delta": getattr(ab, "plddt_delta", None),
-                "plddt_tol": getattr(ab, "plddt_tol", None),
-                "kept": getattr(ab, "kept", None),
-                "verdict": getattr(ab, "verdict", None),
-                "baseline_structures_per_hour": getattr(ab, "baseline_sph", None),
-                "candidate_structures_per_hour": getattr(ab, "candidate_sph", None),
-                "speedup": getattr(ab, "speedup", None),
-                **_intervention_record(mres),
-            },
-            indent=2,
-        )
-    )
-
-    provenance = build_provenance(
-        degradations=degradations,
-        workload_id=workload,
-        fingerprint=qual.fingerprint,
-        run_id=run_id,
-        started_at_ns=started_ns,
-        trace_path=str(trace_path),
-    )
-    provenance.rolled_back = rolled_back
-    verdict = getattr(ab, "verdict", "no A/B result")
-    report_md = write_report(
-        claims=claims,
-        provenance=provenance,
-        qualification_diagnostic=qual.diagnostic,
-        summary=(
-            f"AF2 intervention {spec.name!r}: {verdict}. "
-            f"{mres.n_kernels:,} kernels observed, serialized-concurrency="
-            f"{mres.serialized_text}."
-        ),
-    )
-    _write_report(run_dir, report_md)
-
-    summary = {
-        "run_id": run_id,
-        "workload": workload,
-        "status": "ok",
-        "mode": "intervention",
-        "fingerprint": qual.fingerprint,
-        "commit": qual.commit,
-        "floor": qual.floor,
-        "n_claims": len(claims),
-        "n_rolled_back": len(rolled_back),
-        "n_rejected": 0,
-        "speedup": getattr(ab, "speedup", None),
-        "kept": getattr(ab, "kept", None),
-        "report_path": str(run_dir / "report.md"),
-    }
-    return {"summary": summary, "report_md": report_md, "run_dir": str(run_dir)}
-
-
-def _edge_intervention_result(
-    *,
-    degradations: DegradationLog | None = None,
-    run_dir: Path,
-    run_id: str,
-    workload: str,
-    trace: Any,
-    qual: Any,
-    applicator: Any,
-    started_ns: int,
-    trace_path: Path,
-) -> dict[str, Any]:
-    """Full observe → attribute → select → apply → prove for edge (kitti/nuscenes).
-
-    Mirrors :func:`_hft_intervention_result`/:func:`_openfold_intervention_result`
-    but the gate is detection-equivalence (count + sorted scores within
-    tolerance), not byte-identical output: the applicator's measure() runs the
-    fp32-vs-fp16 A/B and keeps fp16 only if detections stay equivalent AND it is
-    faster, else rolls back to fp32. The claim's ``measured_delta`` is the
-    measured speedup, so a detection regression is never reported as a win.
-    """
-    from gitm.benchmarks.edge.optimize import edge_intervention_spec
-    from gitm.optimizer.apply import apply_intervention
-    from gitm.optimizer.replay import predict_delta
-
-    mres = measure_trace(trace)
-
-    # The applicator carries its own spec; fall back to the module factory.
-    spec = getattr(applicator, "spec", None) or edge_intervention_spec()
-    predicted = predict_delta(trace, spec) if trace.kernels() else spec.expected_delta_mean
-    (run_dir / "ranked_candidates.json").write_text(
-        json.dumps(
-            [{"name": spec.name, "predicted_delta": predicted, "rejected_reason": None}],
-            indent=2,
-        )
-    )
-
-    apply_res = apply_intervention(
-        spec, applicator, min_keep_delta=0.0, audit=AuditLog(run_dir / "audit.jsonl")
-    )
-    ab = applicator.last_result  # EdgeABResult
-
-    evidence = _intervention_evidence(mres, "on-backend fp32-vs-fp16 A/B")
-
-    claims: list[Claim] = []
-    rolled_back: list[str] = []
-    if ab is not None:
-        claims.append(
-            Claim(
-                summary=spec.summary,
-                residual_invariant="stream_concurrency",
-                **_intervention_residual(mres),
-                causal_evidence=evidence,
-                intervention_name=spec.name,
-                # detection-equivalence is the edge correctness gate.
-                measured_delta=(ab.speedup - 1.0) if ab.identical else None,
-                predicted_delta=predicted,
-                rolled_back=apply_res.rolled_back,
-            )
-        )
-        if apply_res.rolled_back:
-            rolled_back.append(spec.name)
-
-    (run_dir / "apply_result.json").write_text(
-        json.dumps(
-            {
-                "intervention": spec.name,
-                "applied": apply_res.applied,
-                "rolled_back": apply_res.rolled_back,
-                "measured_delta": apply_res.measured_delta,
-                "error": apply_res.error,
-                "detections_equivalent": getattr(ab, "identical", None),
-                "kept": getattr(ab, "kept", None),
-                "verdict": getattr(ab, "verdict", None),
-                "baseline_frames_per_second": getattr(ab, "baseline_eps", None),
-                "candidate_frames_per_second": getattr(ab, "candidate_eps", None),
-                "speedup": getattr(ab, "speedup", None),
-                **_intervention_record(mres),
-            },
-            indent=2,
-        )
-    )
-
-    provenance = build_provenance(
-        degradations=degradations,
-        workload_id=workload,
-        fingerprint=qual.fingerprint,
-        run_id=run_id,
-        started_at_ns=started_ns,
-        trace_path=str(trace_path),
-    )
-    provenance.rolled_back = rolled_back
-    verdict = getattr(ab, "verdict", "no A/B result")
-    report_md = write_report(
-        claims=claims,
-        provenance=provenance,
-        qualification_diagnostic=qual.diagnostic,
-        summary=(
-            f"edge intervention {spec.name!r}: {verdict}. "
-            f"{mres.n_kernels:,} kernels observed, serialized-concurrency="
-            f"{mres.serialized_text}."
-        ),
-    )
-    _write_report(run_dir, report_md)
-
-    summary = {
-        "run_id": run_id,
-        "workload": workload,
-        "status": "ok",
-        "mode": "intervention",
-        "fingerprint": qual.fingerprint,
-        "commit": qual.commit,
-        "floor": qual.floor,
-        "n_claims": len(claims),
-        "n_rolled_back": len(rolled_back),
-        "n_rejected": 0,
-        "speedup": getattr(ab, "speedup", None),
-        "kept": getattr(ab, "kept", None),
         "report_path": str(run_dir / "report.md"),
     }
     return {"summary": summary, "report_md": report_md, "run_dir": str(run_dir)}

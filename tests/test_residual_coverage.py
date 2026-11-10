@@ -202,24 +202,6 @@ def test_deviate_clean_trace_reports_nothing_skipped(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["skipped_records"] == {}
 
 
-def test_measurement_json_records_granger_limitations_and_unmeasured_concurrency(tmp_path):
-    import json
-
-    from gitm.optimizer.measure import MEASURE_LIMITATIONS
-    from gitm.optimizer.qualification import QualificationResult
-    from gitm.scheduler.loop import _measurement_result
-
-    _measurement_result(
-        run_dir=tmp_path, run_id="r", workload="hft", trace=_trace([_k("gemm_kernel_a", 1e-3)]),
-        qual=QualificationResult(commit=False, floor=0.0, fingerprint="f"),
-        started_ns=0, trace_path=tmp_path / "t.jsonl",
-    )
-    record = json.loads((tmp_path / "measurement.json").read_text())
-    assert record["serialized_concurrency_fraction"] is None
-    assert record["granger"]["status"] == "insufficient_data"
-    assert record["limitations"] == list(MEASURE_LIMITATIONS)
-
-
 def test_deviate_trace_with_nothing_readable_reports_the_skips(tmp_path, capsys):
     import json
 
