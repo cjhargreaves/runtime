@@ -197,6 +197,25 @@ def test_capture_falls_back_to_noop_trace(tmp_path, monkeypatch):
     assert header["device_count"] == 0
 
 
+# --- shim auto-build --------------------------------------------------------
+
+
+def test_autobuild_skipped_without_gpu(monkeypatch):
+    import gitm.tracer._cupti as c
+
+    monkeypatch.setattr(c, "_BUILD_ATTEMPTED", False)
+    monkeypatch.setattr(c.shutil, "which", lambda _name: None)  # no nvidia-smi
+    assert c._maybe_autobuild() is False
+
+
+def test_autobuild_disabled_by_env(monkeypatch):
+    import gitm.tracer._cupti as c
+
+    monkeypatch.setattr(c, "_BUILD_ATTEMPTED", False)
+    monkeypatch.setenv("GITM_AUTOBUILD_CUPTI", "0")
+    assert c._maybe_autobuild() is False
+
+
 # --- full backend wiring via a fake shim ------------------------------------
 
 

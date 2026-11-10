@@ -37,6 +37,9 @@ The entries below include those changes.
 `invariants.py`, `monitor.py`, `scheduler_attribution.py`,
 `collective_signal.py`, `measure.py`; `gitm/importers/node_rollup.py`;
 `gitm/runtime_driver.py`; and the consumer, `gitm/scheduler/loop.py`.
+`measure.py` and `gitm/runtime_driver.py` were deleted after the audit, with
+the curated workloads (#266). G-10 is the one gap that rests on them and is
+marked closed below.
 
 **Evidence standard.** Each gap carries one of two verdicts:
 
@@ -74,7 +77,7 @@ installed (G-01), its behaviour when it does run was checked with the removed
 | Tiers | Tier 2 "only for multi-stream configs" (`invariants.md:52`) | `Invariant.tier` (`invariants.py:18`) is never read. | Never read | G-26 |
 | Unmodeled and unobserved ops | Every predicted kernel is checked | Kernels with no op, or an op not in the graph, are dropped (`monitor.py:135-140`). Predicted ops with no observed kernel produce no residual. Nothing counts either. | Dropped silently | G-08 |
 | Per-rank scoping | Implicit: one trace vs one graph | `monitor.py:123` reads every kernel with no pid/device filter; the loop calls it on merged captures (`loop.py:651`). | Absent | G-24 |
-| Second "kernel_time" | Invariant 1 is against the roofline prediction | `measure.py:80-89` and `runtime_driver.py:410-423` compute each kernel's duration against its own name's median, then emit `kernel_time` violations under the same name. | A different quantity under the same label | G-10 |
+| Second "kernel_time" | Invariant 1 is against the roofline prediction | `measure.py:80-89` and `runtime_driver.py:410-423` compute each kernel's duration against its own name's median, then emit `kernel_time` violations under the same name. | Closed: both code paths were deleted (#266). Was a different quantity under the same label | G-10 |
 | Graphs checked by `gitm deviate` | Any predicted graph | Dense models exit with code 2 (`deviation.py:872-874`). | Partial coverage | G-34 |
 | Violation record | — | `Violation.detail` (`invariants.py:35`) is never populated. | Unused field | G-38 |
 
@@ -237,6 +240,7 @@ implemented. **Low:** cosmetic, or dead code.
 
 #### G-10 · High · Q1
 **A second `kernel_time` residual, against each kernel's own median, is reported under the same name.**
+- **Status:** closed by #266, which deleted `measure.py` and `gitm/runtime_driver.py` with the curated workloads. Nothing computes this residual any more. The entry stays as the record of the finding, and its line references are to the pinned commit.
 - **Code path:** `measure.py:80-89` and `runtime_driver.py:410-423` compute `(dur − median(dur of same name)) / median`, then run `check_invariants` and Granger on families (`measure.py:91-104`, `runtime_driver.py:433-451`).
 - **Failure case:** a consistently slow kernel never produces a violation; jitter does, and reaches the report as "kernel_time deviation on …" claims (`measure.py:129-134`, `runtime_driver.py:484-495`). `*_measure.json` stores only the violation count.
 - **Evidence:** VERIFIED. 50 identical 5 ms launches gave 0 `kernel_time` violations; a jittered kernel produced them. The `measure_trace` docstring (`measure.py:67-68`) discloses the median baseline; the defect is the output label.

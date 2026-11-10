@@ -122,44 +122,6 @@ def test_too_few_ops_is_insufficient_data():
     assert "fewer than 2 ops" in ranked.reason
 
 
-def test_measurement_families_below_the_threshold_are_on_record():
-    from gitm.optimizer.measure import measure_trace
-    from gitm.tracer.schema import KernelEvent, Trace
-
-    events, t = [], 0
-    for i in range(40):
-        for name, base in (("gemm_kernel_a", 1000 + 37 * (i % 7)), ("softmax_kernel", 400 + 11 * (i % 5))):
-            events.append(KernelEvent(name=name, start_ns=t, end_ns=t + base, stream_id=0, device_id=0))
-            t += base + 10
-    for i in range(10):
-        events.append(KernelEvent(name="layernorm_kernel", start_ns=t, end_ns=t + 300 + i,
-                                  stream_id=0, device_id=0))
-        t += 310
-    trace = Trace(workload_id="w", fingerprint="f", run_id="r", device_count=1, vendor="nvidia",
-                  captured_at_ns=0, duration_ns=t, events=events)
-
-    granger = measure_trace(trace).granger
-    small = {fam: n for fam, n in granger.excluded_ops.items() if "layernorm" in fam}
-    assert list(small.values()) == [10]
-    assert granger.min_obs == 16
-    assert granger.series_lengths[next(iter(small))] == 10
-
-
-def test_measurement_with_only_small_families_says_why():
-    from gitm.optimizer.attribution import granger_evidence
-    from gitm.optimizer.measure import measure_trace
-    from gitm.tracer.schema import KernelEvent, Trace
-
-    events = [KernelEvent(name="softmax_kernel", start_ns=i * 500, end_ns=i * 500 + 400 + i,
-                          stream_id=0, device_id=0) for i in range(10)]
-    trace = Trace(workload_id="w", fingerprint="f", run_id="r", device_count=1, vendor="nvidia",
-                  captured_at_ns=0, duration_ns=10_000, events=events)
-    granger = measure_trace(trace).granger
-    assert granger.status is AnalysisStatus.INSUFFICIENT_DATA
-    assert granger.reason == "no kernel family had 16 samples"
-    assert granger_evidence(granger) == "Granger not run: 0 ops had ≥ 16 samples, need 2"
-
-
 def test_an_op_with_nan_residuals_is_left_out_on_record():
     # As a cause, abs(nan) > band is False: the NaN would silently read as an
     # in-band sample. As an effect, it poisons the estimate.
@@ -250,28 +212,6 @@ def test_statsmodels_that_will_not_import_is_unavailable(monkeypatch):
     ranked = attribute_dr(_residuals({"A": a, "B": a.copy()}), None)
     assert ranked.status is AnalysisStatus.UNAVAILABLE
     assert list(ranked.failures) in (["ImportError"], ["ModuleNotFoundError"])
-
-
-def test_measurement_reason_states_the_threshold_that_applied():
-    from gitm.optimizer.measure import measure_trace
-    from gitm.tracer.schema import KernelEvent, Trace
-
-    # One family with 20 samples, one with 10: attribute() sees one op and
-    # would say "at least 8"; the measurement threshold is 16.
-    events, t = [], 0
-    for i in range(20):
-        events.append(KernelEvent(name="gemm_kernel_a", start_ns=t, end_ns=t + 1000 + 37 * (i % 7),
-                                  stream_id=0, device_id=0))
-        t += 1100
-    for i in range(10):
-        events.append(KernelEvent(name="softmax_kernel", start_ns=t, end_ns=t + 400 + i,
-                                  stream_id=0, device_id=0))
-        t += 500
-    granger = measure_trace(Trace(workload_id="w", fingerprint="f", run_id="r", device_count=1,
-                                  vendor="nvidia", captured_at_ns=0, duration_ns=t,
-                                  events=events)).granger
-    assert granger.status is AnalysisStatus.INSUFFICIENT_DATA
-    assert granger.reason == "fewer than 2 kernel families with at least 16 samples"
 
 
 def test_degraded_pairs_are_flagged_in_the_published_record():

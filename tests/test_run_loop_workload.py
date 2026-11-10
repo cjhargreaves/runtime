@@ -219,35 +219,6 @@ def test_unknown_workload_without_runner_is_rejected_before_capture(tmp_path: Pa
     assert list(tmp_path.glob("runs/*")) == []
 
 
-_REMOVED = ["hft", "hft-lob", "openfold", "alphafold", "af2", "edge", "kitti", "nuscenes"]
-
-
-@pytest.mark.parametrize("label", _REMOVED)
-def test_removed_workloads_are_rejected_before_capture(tmp_path: Path, label: str):
-    """The loop used to prove a curated lever under these labels. It refuses
-    them by name, before anything is built, and says why."""
-    from gitm import optimize
-
-    with pytest.raises(ValueError, match="no longer run by the loop"):
-        optimize(workload=label, budget="1s", scratch=str(tmp_path))
-
-    assert list(tmp_path.glob("runs/*")) == []
-
-
-@pytest.mark.parametrize("label", _REMOVED)
-def test_removed_workloads_are_rejected_with_a_supplied_runner_too(tmp_path: Path, label: str):
-    """A caller's own runner does not get the label past the check, whether the
-    label is passed or is the runner's own ``workload_id``."""
-    from gitm import optimize
-
-    with pytest.raises(ValueError, match="no longer run by the loop"):
-        optimize(workload=label, budget="1s", scratch=str(tmp_path), workload_runner=_Runner())
-    with pytest.raises(ValueError, match="no longer run by the loop"):
-        optimize(budget="1s", scratch=str(tmp_path), workload_runner=_Runner(label))
-
-    assert list(tmp_path.glob("runs/*")) == []
-
-
 def test_supplied_runner_may_carry_any_label(tmp_path: Path, monkeypatch):
     """An embedded caller's own runner is not checked against the registry; the
     run completes on the catalogue path under the caller's label. No lever is
@@ -281,21 +252,6 @@ def test_no_data_run_still_writes_skipped_levers(tmp_path: Path, without_vllm):
     assert result["summary"]["status"] == "no_data"
     record = json.loads((Path(result["run_dir"]) / "skipped_levers.json").read_text())
     assert record == {"patterns": ["kv_cache_dtype_fp8"], "excluded": []}
-
-
-def test_vllm_workload_still_uses_intervention_path(tmp_path: Path, monkeypatch):
-    """vllm-decode keeps the intervention/claims pipeline (the library applies)."""
-    import gitm.scheduler.loop as loop
-
-    monkeypatch.setattr(loop, "capture", _fake_capture_with_kernels("paged_attention"))
-    monkeypatch.setattr(loop, "sync_device", lambda: None)
-
-    from gitm import optimize
-
-    result = optimize(
-        workload="vllm-decode", budget="1s", scratch=str(tmp_path), workload_runner=lambda: {}
-    )
-    assert result["summary"]["mode"] == "intervention"
 
 
 def test_vllm_loop_runs_autoresearch(tmp_path: Path, monkeypatch, without_vllm):
@@ -342,20 +298,12 @@ def test_cli_run_returns_nonzero_on_no_data(tmp_path: Path, capsys):
     assert rc == 3
 
 
-def test_hft_harness_importable_from_package():
-    """The harness must ship in the wheel, i.e. be importable from the package."""
-    from gitm.benchmarks.hft import harness
-
-    assert harness.run_pipeline and harness.load_events and harness.select_backend
-
-
 def test_registry_resolves_vllm_decode_only():
     from gitm.workloads import get_factory, registered
 
     assert registered() == ["vllm-decode"]
     assert get_factory("vllm-decode") is not None
-    for name in ("hft", "hft-lob", "edge", "kitti", "nuscenes", "openfold", "alphafold", "af2"):
-        assert get_factory(name) is None, name
+    assert get_factory("not-a-workload") is None
 
 
 def test_cli_run_rejects_unknown_workload(tmp_path: Path, capsys):
@@ -471,22 +419,6 @@ def test_vllm_engine_shutdown_keeps_global_state_while_another_engine_is_live(mo
     assert destroyed == []
     baseline.gitm_shutdown_fn(baseline)  # last engine out
     assert destroyed == ["model_parallel", "distributed_env"]
-
-
-def test_autobuild_skipped_without_gpu(monkeypatch):
-    import gitm.tracer._cupti as c
-
-    monkeypatch.setattr(c, "_BUILD_ATTEMPTED", False)
-    monkeypatch.setattr(c.shutil, "which", lambda _name: None)  # no nvidia-smi
-    assert c._maybe_autobuild() is False
-
-
-def test_autobuild_disabled_by_env(monkeypatch):
-    import gitm.tracer._cupti as c
-
-    monkeypatch.setattr(c, "_BUILD_ATTEMPTED", False)
-    monkeypatch.setenv("GITM_AUTOBUILD_CUPTI", "0")
-    assert c._maybe_autobuild() is False
 
 
 def test_vllm_factory_returns_runner_with_live_engine_hooks(monkeypatch):

@@ -18,7 +18,7 @@ from gitm.tracer.schema import KernelEvent, MemcpyEvent, SyncEvent, Trace
 def without_vllm(monkeypatch):
     """vLLM is not importable for the duration of the test, wherever it runs.
 
-    CI installs ``.[dev,bench]``, which has no vLLM, and the tests of the offline
+    CI installs ``.[dev]``, which has no vLLM, and the tests of the offline
     fallback were written against that box. Anywhere vLLM is installed — every
     machine that actually runs the loop — they failed, and the end-to-end one
     built a real engine on the GPU. A ``None`` entry in ``sys.modules`` makes

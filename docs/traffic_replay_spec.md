@@ -37,9 +37,9 @@ recorded in `TraceMeta.notes` rather than rejected — so a future `BurstGPT_4`
 loads instead of raising. `BurstGPT_without_fails_3.csv` carries the same eight.
 
 Real fixtures are the **first 400 rows of each real file**, unmodified, plus
-three hand-authored dirty files that exercise every drop reason. All six are
-pinned by sha256 in `manifest.yaml` (`gitm.bench.manifest/v1`, the same contract
-the other benchmarks use).
+three hand-authored dirty files that exercise every drop reason, committed under
+`tests/fixtures/traffic/`. Every loaded trace records the sha256 of the raw bytes
+it was read from in `TraceMeta.sha256` (`gitm.traffic.adapters.sha256_file`).
 
 ## 2. The canonical schema
 

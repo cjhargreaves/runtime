@@ -355,13 +355,6 @@ def _final_check_md(final_check: dict[str, Any]) -> str:
 
 _BUDGET_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd])\s*$")
 
-# Labels whose apply-and-prove branches this loop used to carry (hft, OpenFold,
-# edge). Their applicators still ship, so without this a caller's own runner
-# could carry one under these labels and the run would quietly skip the A/B it
-# used to do. Rejected by name until that code is deleted; this goes with it.
-_REMOVED_WORKLOADS = frozenset(
-    {"hft", "hft-lob", "openfold", "alphafold", "af2", "edge", "kitti", "nuscenes"})
-
 
 def _parse_budget_s(budget: str) -> float:
     m = _BUDGET_RE.match(budget.lower())
@@ -1156,18 +1149,6 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         # budget without the thing it asked for, and say nothing.
         raise ValueError(
             f"rerank must be one of {RERANK_MODES}, got {cfg.rerank!r}")
-    # A supplied runner's own label counts as well: with no ``cfg.workload`` it
-    # replaces the default further down, after the run directory exists.
-    _runner_label = (getattr(cfg.workload_runner, "workload_id", None)
-                     if cfg.workload is None else None)
-    _removed = next((w for w in (workload, _runner_label)
-                     if isinstance(w, str) and w in _REMOVED_WORKLOADS), None)
-    if _removed is not None:
-        # Whether or not a runner was supplied: the curated A/B ran under these
-        # labels for either, and neither gets it any more.
-        raise ValueError(
-            f"workload {_removed!r} is no longer run by the loop: its curated "
-            "apply-and-prove branch was removed")
     if cfg.workload_runner is None and workload not in registered():
         # Checked before the health check and the capture: a typo'd workload
         # would otherwise spend the run measuring nothing. A registry lookup

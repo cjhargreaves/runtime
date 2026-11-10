@@ -24,11 +24,10 @@ if command -v apt-get >/dev/null 2>&1; then
     echo "WARN: apt-get deps step skipped/failed (may already be present)"
 fi
 
-echo "==> python package (+ dev + full GPU stack: cuDF/CuPy/CUPTI/NVML)"
+echo "==> python package (+ dev + GPU extras: CUPTI/NVML)"
 pip install -q -U pip
-# The [gpu] extra pulls cuDF/CuPy + the CUPTI/runtime wheels; cuDF/CuPy resolve
-# from NVIDIA's index, hence --extra-index-url.
-pip install -q --extra-index-url=https://pypi.nvidia.com -e ".[dev,bench,gpu]"
+# The [gpu] extra pulls the CUPTI/runtime wheels and NVML.
+pip install -q -e ".[dev,gpu]"
 
 echo "==> CUPTI matching the driver's CUDA version"
 # CUPTI's Activity API needs libcupti's major to match the *driver* (else
@@ -37,13 +36,6 @@ echo "==> CUPTI matching the driver's CUDA version"
 # then links the driver-matched one. The -cu12 wheel is the fallback header source.
 pip install -q nvidia-cuda-cupti nvidia-cuda-cupti-cu12 nvidia-cuda-runtime-cu12 \
   || echo "WARN: could not install CUPTI wheels — shim build will look for a toolkit instead"
-
-echo "==> GPU compute libs (RAPIDS cuDF + CuPy, CUDA 12)"
-# cuDF/CuPy power the real HFT harness path. If this fails the harness still
-# runs, falling back to pandas (gpu_name=cpu) — fine for capture tests, not for
-# the real throughput numbers.
-pip install -q --extra-index-url=https://pypi.nvidia.com cudf-cu12 cupy-cuda12x \
-  || echo "WARN: cuDF/CuPy install failed — HFT harness will fall back to pandas"
 
 echo "==> vLLM stack pinned to this host's driver"
 # A pod's NVIDIA driver belongs to the HOST, and RunPod reschedules pods across
@@ -63,7 +55,7 @@ if PLAN=$(python -m gitm.cuda_env --plan) && [ -n "$PLAN" ]; then
 else
   python -m gitm.cuda_env || true   # prints the unsupported-host diagnosis + fix
   echo "WARN: no pinned vLLM stack for this driver — vllm-decode will refuse to run."
-  echo "      Everything else (hft/edge/biotech, the tracer) still works."
+  echo "      Everything else (the tracer) still works."
 fi
 
 echo "==> build CUPTI tracer targets (in-process shim + injection lib)"
@@ -76,7 +68,6 @@ INJECT_LIB="$(python -c 'from gitm.tracer.injection import lib_path; print(lib_p
 echo "==> done."
 echo "    Smoke check : ./scripts/verify_infra.sh"
 echo "    Real run    : gitm run --workload vllm-decode"
-echo "    Full driver : gitm-run-workload --workload hft --seed 42 --stage \$GITM_BENCH_STAGE"
 echo
 echo "    Tracing vLLM (or anything that runs CUDA in a CHILD process):"
 echo "    the in-process shim cannot see those kernels — vLLM V1 runs the model in a"

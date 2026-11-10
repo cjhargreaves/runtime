@@ -75,8 +75,8 @@ class Residuals:
     """Residuals against predicted graph. Per-kernel + per-stream-set.
 
     The coverage fields say how much of the trace the residuals describe. They
-    are filled by :func:`residuals`; a hand-built ``Residuals`` (measure.py,
-    runtime_driver.py) leaves them at their defaults.
+    are filled by :func:`residuals`; a hand-built ``Residuals`` leaves them at
+    their defaults.
     """
 
     per_kernel: list[KernelResidual] = field(default_factory=list)

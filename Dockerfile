@@ -33,13 +33,9 @@ WORKDIR /opt/gitm
 # Pinned GPU compute stack, tied to the CUDA 12.4 base. Confirm these resolve on
 # first build; once the image is pushed the digest freezes them for everyone.
 ARG TORCH_VERSION=2.4.1
-ARG CUDF_VERSION=24.10.01
-ARG CUPY_VERSION=13.3.0
 RUN python -m pip install --upgrade pip \
     && python -m pip install "torch==${TORCH_VERSION}" \
-    --index-url https://download.pytorch.org/whl/cu124 \
-    && python -m pip install --extra-index-url=https://pypi.nvidia.com \
-    "cudf-cu12==${CUDF_VERSION}" "cupy-cuda12x==${CUPY_VERSION}"
+    --index-url https://download.pytorch.org/whl/cu124
 
 # The package + its CPU deps, pinned via constraints.txt for reproducibility.
 COPY pyproject.toml constraints.txt README.md ./
@@ -53,7 +49,7 @@ COPY scripts ./scripts
 # fails those checks.
 COPY deploy ./deploy
 COPY Dockerfile Dockerfile.rocm ./
-RUN python -m pip install -e ".[dev,bench,nvidia]" -c constraints.txt
+RUN python -m pip install -e ".[dev,nvidia]" -c constraints.txt
 
 # Build the CUPTI tracer shim against this image's CUDA toolkit.
 RUN python -m gitm.tracer._cupti.build

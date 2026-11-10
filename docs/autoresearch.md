@@ -66,8 +66,8 @@ computed (`gitm/optimizer/monitor.residuals` → the gap-vs-ceiling
 whose kernels run furthest **over** the predicted ceiling — the biggest gap.
 
 Two things this deliberately is **not**:
-- not `measure_trace`'s residual, which is within-kernel-type jitter (a uniformly
-  slow, dominant op has ~0 jitter);
+- not within-kernel-type jitter, each kernel against the median of its own name
+  (a uniformly slow, dominant op has ~0 jitter);
 - not the top Granger hypothesis, which is ranked by p-value (significance), not
   gap magnitude.
 

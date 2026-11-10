@@ -62,7 +62,7 @@ COPY scripts ./scripts
 # fails those checks.
 COPY deploy ./deploy
 COPY Dockerfile Dockerfile.rocm ./
-RUN pip install -e ".[dev,bench]" -c constraints.txt
+RUN pip install -e ".[dev]" -c constraints.txt
 
 # Build the ROCm tracer tool against this image's rocprofiler-sdk.
 RUN python -m gitm.tracer._rocm.build

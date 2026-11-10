@@ -12,8 +12,7 @@ Splits fields into two classes:
   loudly.
 
 Exit 0 if the exact-match contract holds, 1 otherwise. Performance numbers
-themselves live in the per-benchmark BaselineRun JSONs and are gated separately
-by ``gitm.bench`` (the <2% spread rule) — this tool checks you're on the same
+themselves are gated separately; this tool checks you're on the same
 software+data footing for that comparison to mean anything.
 """
 

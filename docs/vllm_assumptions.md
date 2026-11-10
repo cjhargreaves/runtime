@@ -3,8 +3,8 @@
 | # | File | Function / line | Assumption | Engine-specific or common loop |
 |---|---|---|---|---|
 | 1 | `gitm/serve/discover.py` | `is_vllm_server` (77), `find_vllm_pids` (210) | A server to attach to is a `vllm serve` process; SGLang servers are never found | Engine-specific |
-| 2 | `gitm/scheduler/loop.py` | `_run_loop` workload checks (1163, 1171) | Every accepted workload takes the catalogue path built for `vllm-decode`. The curated labels in `_REMOVED_WORKLOADS` are rejected, and without a caller-supplied runner the workload must be in `gitm.workloads.registered()`; both fail before the health check | Common loop |
-| 3 | `gitm/scheduler/loop.py` | `_run_loop` (1153) | With no workload given, the workload is `vllm-decode` | Common loop |
+| 2 | `gitm/scheduler/loop.py` | `_run_loop` unknown-workload check (1152) | Without a caller-supplied runner, the workload must be in `gitm.workloads.registered()`, which is `vllm-decode` only; anything else is rejected before the health check | Common loop |
+| 3 | `gitm/scheduler/loop.py` | `_run_loop` (1146) | With no workload given, the workload is `vllm-decode` | Common loop |
 | 4 | `gitm/kernels/spec.py` | `Applicability.workloads` (18) | A lever with no `workloads` set applies to `vllm-decode` only | Common loop |
 | 5 | `gitm/kernels/library.yaml` | every lever's `applicability.workloads` | Levers are gated to `vllm-decode` | Common loop |
 | 6 | `gitm/optimizer/vllm_knobs.py` | `get_knob` (178), `set_knob` (199) | Knob names map to vLLM config paths on a live `LLM` object, e.g. `scheduler_config.max_num_seqs` | Engine-specific |

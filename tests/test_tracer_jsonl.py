@@ -2,7 +2,7 @@
 serialization contract.
 
 A trace is captured as JSONL: header on line 1, one event per subsequent
-line. Replay, `gitm.bench`, and any future inspection tooling all parse it
+line. Replay and any future inspection tooling parse it
 back. If serialization and deserialization disagree even on a single field,
 silent corruption propagates. These tests cover each event type in the
 discriminated union plus a few real-world cases (unicode workload IDs,

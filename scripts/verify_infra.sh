@@ -25,17 +25,17 @@ check() {
 
 echo "==================== TIER 1: static / CI ===================="
 check "pytest (full suite)"            "$PY -m pytest -q"
-check "ruff (lint, new surface)"       "ruff check gitm/bench gitm/tracer/_cupti gitm/tracer/_cupti_decode.py gitm/tracer/cupti.py gitm/optimizer/apply.py benchmarks tests/test_bench.py tests/test_bench_datasets.py tests/test_cupti.py tests/test_hft_harness.py tests/test_framework_harnesses.py tests/test_apply_rollback.py"
+check "ruff (lint, new surface)"       "ruff check gitm tests"
 check "import sanity (all new modules)" "$PY - <<'EOF'
 import importlib
-for m in ['gitm.bench.schema','gitm.bench.manifest','gitm.bench.baseline','gitm.bench.profile','gitm.bench.edge_manifest','gitm.bench.results','gitm.bench.runner','gitm.bench.reproduce','gitm.bench.cli','gitm.tracer.cupti','gitm.tracer._cupti_decode','gitm.optimizer.apply','gitm.benchmarks.hft.harness','gitm.runtime_driver','gitm.workloads','benchmarks.hft.generate','benchmarks.hft.harness','benchmarks.biotech.fetch','benchmarks.biotech.harness','benchmarks.edge.fetch','benchmarks.edge.harness','benchmarks.overhead.measure_overhead']:
+for m in ['gitm.tracer.cupti','gitm.tracer._cupti_decode','gitm.optimizer.apply','gitm.workloads','benchmarks.overhead.measure_overhead']:
     importlib.import_module(m)
 EOF"
 check "intervention library validates" "$PY -c 'from gitm.kernels import load_library; assert load_library()'"
 check "wheel build + data files"        "$PY -m build --wheel >/dev/null 2>&1 && $PY - <<'EOF'
 import zipfile, glob
 n = zipfile.ZipFile(sorted(glob.glob('dist/*.whl'))[-1]).namelist()
-for f in ['gitm/bench/templates/results.md.j2','gitm/tracer/_cupti/cupti_shim.c','gitm/tracer/_cupti/cupti_core.c','gitm/tracer/_cupti/cupti_core.h','gitm/tracer/_cupti/cupti_inject.c','gitm/kernels/library.yaml']:
+for f in ['gitm/tracer/_cupti/cupti_shim.c','gitm/tracer/_cupti/cupti_core.c','gitm/tracer/_cupti/cupti_core.h','gitm/tracer/_cupti/cupti_inject.c','gitm/kernels/library.yaml']:
     assert f in n, f
 EOF"
 rm -rf dist build gitm.egg-info 2>/dev/null
@@ -75,16 +75,11 @@ EOF
 fi
 
 echo "==================== TIER 2: functional end-to-end (CPU) ===================="
-for B in hft biotech edge; do
-  check "smoke loop: $B (generate->freeze->verify->baseline->reproduce)" \
-    "cd benchmarks/$B && export GITM_SCRATCH=\$(mktemp -d) && make smoke 2>&1 | grep -q 'REPRODUCIBLE'; rc=\$?; rm -f manifest.yaml manifest.jsonl results.md; rm -rf \$GITM_SCRATCH; exit \$rc"
-done
 check "embedded optimize() loop" "GITM_SCRATCH=\$(mktemp -d) $PY -c \"
 from gitm import optimize; import pathlib
 r=optimize(workload='vllm-decode', budget='1s', target=0.15)
 assert pathlib.Path(r['summary']['report_path']).exists()\""
 check "gitm doctor"  "GITM_SCRATCH=\$(mktemp -d) $PY -m gitm.cli doctor"
-check "gitm.bench CLI help" "$PY -m gitm.bench --help"
 check "overhead harness runs" "$PY -m benchmarks.overhead.measure_overhead --runs 2 --steps 30"
 
 echo "==================== TIER 3: GPU box (auto-detected) ===================="
@@ -92,30 +87,6 @@ if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name --format=csv,noheader | head -1 | sed 's/^/  GPU: /'
   check "CUPTI shim builds (real CUDA toolkit)" "$PY -m gitm.tracer._cupti.build"
   check "live CUPTI capture yields sane kernel events" "$PY scripts/gpu_live_capture.py"
-  # HFT on cuDF/CuPy — only meaningful when those are installed.
-  check "HFT harness runs on GPU (gpu_name != cpu)" "$PY - <<'EOF'
-import sys
-try:
-    import cudf, cupy  # noqa: F401
-except Exception:
-    print('cuDF/CuPy not installed; harness would fall back to pandas'); sys.exit(2)
-import tempfile, os, json, io, contextlib
-from pathlib import Path
-from benchmarks.hft.generate import GenConfig, generate
-from benchmarks.hft import harness
-stage = Path(tempfile.mkdtemp())
-generate(GenConfig(events=200000, seed=42, events_per_file=200000), stage/'hft_x_seed42')
-os.environ['GITM_BENCH_STAGE'] = str(stage)
-buf = io.StringIO()
-with contextlib.redirect_stdout(buf):
-    harness.main(['--seed','42','--warm-seconds','60'])
-payload = json.loads(buf.getvalue().strip().splitlines()[-1])
-assert payload['gpu_name'] != 'cpu', 'harness fell back to CPU: '+payload['gpu_name']
-print('HFT on', payload['gpu_name'], '->', f\"{payload['metric_value']:.3g} events/s\")
-EOF"
-  echo "  Manual follow-ups (drive by hand — need weights/DBs/scale):"
-  echo "    [ ] benchmarks/biotech,edge: fill load_*_runner bodies; run real inference"
-  echo "    [ ] real 1B-event baselines: spread <2% and GPU-active <85% on hardware"
 else
   echo "  No GPU detected — skipping. On a RunPod CUDA box, first run:"
   echo "    bash scripts/gpu_setup.sh   # install deps + build the CUPTI shim"

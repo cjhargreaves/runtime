@@ -138,15 +138,6 @@ def test_serialized_fraction_is_not_measured_below_two_kernels():
     assert serialized_text(0.25, 5) == "0.250"
 
 
-def test_measurement_with_one_kernel_has_no_concurrency_value():
-    from gitm.optimizer.measure import measure_trace, measurement_summary
-
-    result = measure_trace(_trace([_k("gemm_kernel_a", 1e-3)]))
-    assert result.serialized_fraction == 0.0  # internal value, unchanged
-    assert result.serialized_measured is None
-    assert "serialized-concurrency=n/a (fewer than 2 kernels)" in measurement_summary("w", result)
-
-
 # ── gitm deviate: records it could not read ─────────────────────────────────
 
 

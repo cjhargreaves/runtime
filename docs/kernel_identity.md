@@ -82,9 +82,10 @@ that does `nvtx.range_push(f"L{i}/{op}")` / `range_pop()`. Near-zero overhead
 (host-side only), and the layer index falls out of the module's qualified
 name for free — the thing `classify_op` can never recover.
 
-This is trivial for the **in-process** path (`gitm/runtime_driver.py` already
-runs `work()` inside the process holding the model — hooks register directly
-on the live `nn.Module` tree before `capture()` starts). It is *not* trivial
+This is trivial for an **in-process** path, where the workload runs inside the
+process holding the model: hooks register directly on the live `nn.Module` tree
+before `capture()` starts. (`gitm/runtime_driver.py`, the driver that did this,
+was removed with the curated workloads in #266.) It is *not* trivial
 for the **out-of-process attach** path (`gitm/deploy/attach.py`): that module's
 docstring describes "install removable telemetry shim into the job's
 user-space env" but the actual injection mechanism into an already-running

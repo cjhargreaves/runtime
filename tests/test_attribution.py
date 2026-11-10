@@ -238,32 +238,6 @@ def test_unknown_status_raises():
         granger_evidence(hyps)
 
 
-def test_measurement_claims_carry_the_failure(monkeypatch):
-    from gitm.optimizer.measure import measure_trace, measurement_claims
-    from gitm.tracer.schema import KernelEvent, Trace
-
-    def broken(*args, **kwargs):
-        raise TypeError("unexpected keyword argument 'verbose'")
-
-    monkeypatch.setattr(stattools, "grangercausalitytests", broken)
-    rng = np.random.default_rng(3)
-    events, t = [], 0
-    for _ in range(64):
-        for name, base in (("gemm_kernel_a", 1000), ("softmax_kernel", 400)):
-            dur = int(base * (1 + rng.normal(0, 0.3)))
-            events.append(KernelEvent(start_ns=t, end_ns=t + dur, stream_id=7, device_id=0, name=name))
-            t += dur + 10
-    trace = Trace(workload_id="t", fingerprint="f", run_id="r", device_count=1, vendor="nvidia",
-                  captured_at_ns=0, duration_ns=t, events=events)
-    result = measure_trace(trace)
-    claims = measurement_claims(result)
-    assert result.granger.status is AnalysisStatus.FAILED
-    assert claims
-    for claim in claims:
-        assert claim.causal_evidence.startswith("Granger failed: 0/")
-        assert "no ranked hypothesis" not in claim.causal_evidence
-
-
 def test_a_broken_statsmodels_install_is_unavailable_not_a_crash(monkeypatch):
     # A binary mismatch raises ValueError at import, not ImportError; the loop
     # calls attribute() unguarded, so it must not propagate.

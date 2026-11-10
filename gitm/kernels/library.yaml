@@ -17,8 +17,7 @@
 # none of those op names occur.
 #
 # Empty means 0 coverage (not 100%) for levers the decode-only predicted graph
-# can't represent (prefill-side, orchestration). Non-vLLM entries (edge/HFT)
-# keep their own vocabulary via substring fallback.
+# can't represent (prefill-side, orchestration).
 # Shared multiplier ladder for sweeping relative levers — same as
 # autoresearch's _GRID_MULTIPLIERS, one canonical convention.
 _relative_sweep: &sweep_grid [0.5, 2.0, 4.0]
