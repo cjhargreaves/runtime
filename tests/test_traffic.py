@@ -8,6 +8,7 @@ source), so these numbers describe real production traffic, not a mock.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -20,13 +21,13 @@ from gitm.traffic.replay import read_timed_trace, write_timed_trace
 from gitm.traffic.schema import CanonicalRequest, DropReason, Trace, TraceMeta
 from gitm.traffic.validate import REPLAY_THRESHOLDS, SAMPLED_THRESHOLDS, compare
 
-#: Fixtures live beside the benchmark spec, not inside the package: they are
+#: Fixtures live under ``tests/fixtures/``, not inside the package: they are
 #: data, and the wheel ships ``gitm`` only. ``$GITM_TRAFFIC_FIXTURES`` overrides
 #: for an installed checkout.
 FIXTURES = Path(
     os.environ.get(
         "GITM_TRAFFIC_FIXTURES",
-        Path(__file__).resolve().parents[1] / "benchmarks" / "traffic_replay" / "fixtures",
+        Path(__file__).resolve().parent / "fixtures" / "traffic",
     )
 )
 
@@ -67,7 +68,7 @@ def _fixture(name: str) -> Path:
     p = FIXTURES / name
     if not p.exists():
         raise FileNotFoundError(
-            f"fixture {p} not found. Fixtures live in benchmarks/traffic_replay/fixtures/; "
+            f"fixture {p} not found. Fixtures live in tests/fixtures/traffic/; "
             "set $GITM_TRAFFIC_FIXTURES if this is an installed checkout."
         )
     return p
@@ -589,3 +590,33 @@ def test_join_accounts_for_every_result_key() -> None:
     result = json.loads(_fixture(BENCHSERVE_RESULT).read_text(encoding="utf-8"))
     assert len(result) == 34, len(result)
     assert unjoined_keys(result) == [], unjoined_keys(result)
+
+
+def test_sha256_file_streams_digest_and_size(tmp_path):
+    from gitm.traffic.adapters import sha256_file
+
+    p = tmp_path / "blob.bin"
+    p.write_bytes(b"abc" * 1000)
+    digest, n = sha256_file(p, chunk=7)
+    assert n == 3000
+    assert digest == hashlib.sha256(b"abc" * 1000).hexdigest()
+
+
+def test_adapters_import_without_gitm_bench(monkeypatch):
+    """The trace loaders hash their source themselves; they must not need the
+    benchmark harness package to be installed."""
+    import importlib
+    import sys
+
+    monkeypatch.setitem(sys.modules, "gitm.bench", None)
+    monkeypatch.setitem(sys.modules, "gitm.bench.manifest", None)
+    monkeypatch.delitem(sys.modules, "gitm.traffic.adapters", raising=False)
+    adapters = importlib.import_module("gitm.traffic.adapters")
+    assert adapters.sha256_file.__module__ == "gitm.traffic.adapters"
+
+
+def test_gui_default_root_is_the_committed_fixture_dir():
+    from gitm.traffic.gui import DEFAULT_ROOT
+
+    assert DEFAULT_ROOT.is_dir()
+    assert (DEFAULT_ROOT / "mooncake_slice.jsonl").is_file()

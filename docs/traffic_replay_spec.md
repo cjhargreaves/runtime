@@ -18,9 +18,9 @@ python -m gitm.traffic --sweep   burstgpt <BurstGPT_1.csv>         # the grid
 
 | source | format | timestamps | session | prefix identity | fixture |
 |---|---|---|---|---|---|
-| **BurstGPT_1/_2** | CSV, 6 columns: `Timestamp,Model,Request tokens,Response tokens,Total tokens,Log Type` | **seconds** | none | none | `fixtures/burstgpt_slice.csv` |
-| **BurstGPT_3** | CSV, 8 columns: `Timestamp,`**`Session ID,Elapsed time,`**`Model,Request tokens,Response tokens,Total tokens,Log Type` | **seconds** | `Session ID` (UUID) | none | `fixtures/burstgpt3_slice.csv` |
-| **Mooncake** | JSONL, `{timestamp, input_length, output_length, hash_ids}` | **milliseconds** | none | `hash_ids`, **512-token** blocks | `fixtures/mooncake_slice.jsonl` |
+| **BurstGPT_1/_2** | CSV, 6 columns: `Timestamp,Model,Request tokens,Response tokens,Total tokens,Log Type` | **seconds** | none | none | `tests/fixtures/traffic/burstgpt_slice.csv` |
+| **BurstGPT_3** | CSV, 8 columns: `Timestamp,`**`Session ID,Elapsed time,`**`Model,Request tokens,Response tokens,Total tokens,Log Type` | **seconds** | `Session ID` (UUID) | none | `tests/fixtures/traffic/burstgpt3_slice.csv` |
+| **Mooncake** | JSONL, `{timestamp, input_length, output_length, hash_ids}` | **milliseconds** | none | `hash_ids`, **512-token** blocks | `tests/fixtures/traffic/mooncake_slice.jsonl` |
 
 All three formats were read off the real published files, not off a paper.
 Sources: `HPMLL/BurstGPT` — `data/BurstGPT_1.csv` on `main`, and

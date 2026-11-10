@@ -24,12 +24,14 @@ would put empty prefills into every regime fit.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 from collections import Counter
 from pathlib import Path
 
-from gitm.bench.manifest import sha256_file
 from gitm.traffic.schema import CanonicalRequest, DropReason, Trace, TraceMeta
+
+_CHUNK = 1 << 20  # 1 MiB — stream, never slurp a TB file into RAM.
 
 #: Tokens per ``hash_ids`` entry in the published Mooncake traces.
 MOONCAKE_BLOCK_TOKENS = 512
@@ -50,6 +52,20 @@ _BURSTGPT_COLUMNS = (
 _BURSTGPT_SESSION = "Session ID"
 _BURSTGPT_ELAPSED = "Elapsed time"
 _BURSTGPT_OPTIONAL = (_BURSTGPT_SESSION, _BURSTGPT_ELAPSED)
+
+
+def sha256_file(path: str | Path, *, chunk: int = _CHUNK) -> tuple[str, int]:
+    """Return ``(hex_digest, byte_count)`` for a file, streamed in chunks."""
+    h = hashlib.sha256()
+    n = 0
+    with open(path, "rb") as fh:
+        while True:
+            block = fh.read(chunk)
+            if not block:
+                break
+            h.update(block)
+            n += len(block)
+    return h.hexdigest(), n
 
 
 class _Collector:

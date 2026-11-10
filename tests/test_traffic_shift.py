@@ -23,7 +23,7 @@ from gitm.traffic.shift import (
     detect_shift,
 )
 
-FIXTURE = Path(__file__).resolve().parents[1] / "benchmarks/traffic_replay/fixtures/mooncake_slice.jsonl"
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "traffic" / "mooncake_slice.jsonl"
 BASE_S, WINDOW_S = 600.0, 300.0
 
 

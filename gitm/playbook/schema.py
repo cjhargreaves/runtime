@@ -42,7 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from gitm.traffic.regime import Regime
 from gitm.traffic.results import BenchRun
 
-#: Schema identity, in the style of ``gitm.bench.manifest.SCHEMA``. Bump on any
+#: Schema identity, in the style of ``gitm.traffic.schema.SCHEMA``. Bump on any
 #: field change that is not purely additive.
 SCHEMA = "gitm.playbook.row/v1"
 
@@ -202,7 +202,7 @@ class Provenance(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     trace_source: str  # adapter name, e.g. "mooncake"
-    trace_sha256: str  # of the raw file, via gitm.bench.manifest
+    trace_sha256: str  # of the raw file, via gitm.traffic.adapters.sha256_file
     trace_drops: dict[str, int] = Field(default_factory=dict)
     regime_label: str  # Regime.label() as it stood when measured
     #: Where the per-repeat raw numbers live. D2 requires them; a summarized

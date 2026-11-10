@@ -15,7 +15,7 @@ import pytest
 from gitm.traffic.offline import batch_from_trace, load_batch, parse_spec
 from gitm.traffic.schema import CanonicalRequest, Trace, TraceMeta
 
-FIXTURES = Path(__file__).resolve().parents[1] / "benchmarks" / "traffic_replay" / "fixtures"
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "traffic"
 MOONCAKE = FIXTURES / "mooncake_slice.jsonl"
 BURSTGPT = FIXTURES / "burstgpt_slice.csv"
 

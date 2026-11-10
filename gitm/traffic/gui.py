@@ -53,7 +53,7 @@ HOST = "127.0.0.1"
 MAX_ROWS_CAP = 20_000
 
 #: Where traces may be read from. One directory, resolved once at startup.
-DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "benchmarks" / "traffic_replay" / "fixtures"
+DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "traffic"
 
 _SUFFIX_ADAPTER = {".csv": "burstgpt", ".jsonl": "mooncake"}
 

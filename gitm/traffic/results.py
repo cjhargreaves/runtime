@@ -51,7 +51,7 @@ from gitm.traffic.regime import Regime
 from gitm.traffic.replay import ReplayPlan
 from gitm.traffic.schema import TraceMeta
 
-#: Schema identity, in the style of ``gitm.bench.manifest.SCHEMA``.
+#: Schema identity, in the style of ``gitm.traffic.schema.SCHEMA``.
 SCHEMA = "gitm.traffic.benchrun/v1"
 
 #: Waiting on the shared config-capture schema (risk R1). Grep-able.

@@ -127,7 +127,7 @@ read JSON  →  [seam 3] metrics match plan; regime attached
 
 - BurstGPT is CSV; Mooncake is JSONL.
 - BurstGPT is the burstiness reference; Mooncake supplies prefix-cache relationships.
-- Written before D4 existed (superseded 2026-09-02, session 4). D4 now lives at `runtime/gitm/playbook/` with `benchmarks/playbook/examples.json`. Built schema differs from early examples: separate `model` / `model_revision`, delta key `delta` (not `measured_delta`), `regime` is the whole `Regime` object (not a pipe-joined label), and every row has `evidence` (`measured` → `illustrative`).
+- Written before D4 existed (superseded 2026-09-02, session 4). D4 now lives at `runtime/gitm/playbook/` with `tests/fixtures/playbook/examples.json`. Built schema differs from early examples: separate `model` / `model_revision`, delta key `delta` (not `measured_delta`), `regime` is the whole `Regime` object (not a pipe-joined label), and every row has `evidence` (`measured` → `illustrative`).
 - Shared config-capture schema still missing (risk R1). D4’s `EnvCapture` is a named subset marked `pending-config-capture` until real types land.
 
 ---

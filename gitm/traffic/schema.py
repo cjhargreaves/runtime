@@ -29,7 +29,7 @@ from enum import Enum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-#: Schema identity, in the style of ``gitm.bench.manifest.SCHEMA``. Bump on any
+#: Schema identity (``gitm.<area>.<record>/v<N>``). Bump on any
 #: field change that a consumer could misread as the old meaning.
 SCHEMA = "gitm.traffic.trace/v1"
 
@@ -118,7 +118,7 @@ class TraceMeta(BaseModel):
     schema_id: str = SCHEMA
     source: str  # adapter name, e.g. "burstgpt"
     path: str  # the file that was read
-    sha256: str  # of the raw bytes — pins the trace to bytes, per gitm.bench.manifest
+    sha256: str  # of the raw bytes — pins the trace to bytes, via gitm.traffic.adapters.sha256_file
     source_url: str | None = None  # where the raw file came from, when known
 
     rows_read: int = 0

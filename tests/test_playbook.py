@@ -46,7 +46,7 @@ from gitm.traffic.regime import Regime, SourceKind
 EXAMPLES = Path(
     os.environ.get(
         "GITM_PLAYBOOK_EXAMPLES",
-        Path(__file__).resolve().parents[1] / "benchmarks" / "playbook" / "examples.json",
+        Path(__file__).resolve().parent / "fixtures" / "playbook" / "examples.json",
     )
 )
 
