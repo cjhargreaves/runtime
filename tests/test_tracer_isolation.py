@@ -259,14 +259,45 @@ def test_an_operators_runner_choice_is_kept(tmp_path, monkeypatch):
     assert all(row[2] == "1" for row in seen)
 
 
-def test_layer_labels_are_off_by_default_on_amd(tmp_path, monkeypatch):
-    """Two Kimi K2.5 runs on MI355X hung at the first labelled decode, so AMD
-    keeps the pre-label behaviour unless the operator opts in."""
+def test_layer_labels_are_on_by_default_on_amd(tmp_path, monkeypatch):
+    """rocTX through rocprofiler-sdk, as NVTX through CUPTI. Without the ranges
+    an MI355X opening trace mapped 35% of kernel time to a graph op instead of
+    81%: hipBLASLt's Cijk_ GEMMs name no projection."""
     monkeypatch.delenv("GITM_VLLM_NVTX", raising=False)
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setattr(injection, "active_vendor", lambda: "amd")
-    seen, _ = _engines_with_nvtx(tmp_path, monkeypatch)
-    assert all(row[0] is False for row in seen)
+    monkeypatch.setattr(injection, "detect_vendor", lambda: "amd")
+    seen, (opening, candidate, baseline, retrace) = _engines_with_nvtx(tmp_path, monkeypatch)
+    assert [row[0] for row in seen] == [True, False, False, True]
+    assert opening.gitm_labelled and retrace.gitm_labelled
+    assert not candidate.gitm_labelled and not baseline.gitm_labelled
+
+
+def test_an_unlabelled_rebuild_keeps_the_tracer_and_drops_the_ranges_for_good(
+        tmp_path, monkeypatch):
+    """The loop's fallback after a labelled engine fails: still traced, so every
+    kernel is recorded, but no later re-trace walks into the same failure."""
+    monkeypatch.delenv("GITM_VLLM_NVTX", raising=False)
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    seen, (opening, *_rest) = _engines_with_nvtx(tmp_path, monkeypatch)
+    fallback = opening.gitm_unlabelled_rebuild_fn(opening)
+    later = fallback.gitm_traced_rebuild_fn(fallback)
+    assert fallback.gitm_traced and later.gitm_traced
+    assert not fallback.gitm_labelled and not later.gitm_labelled
+    assert seen[-2:] == [(False, None, None), (False, None, None)]
+
+
+def test_the_unlabelled_rebuild_drops_ranges_the_extra_json_asked_for(tmp_path, monkeypatch):
+    """GITM_VLLM_EXTRA_JSON can carry the flag itself. The fallback still turns
+    it off, or it would rebuild the engine that just failed."""
+    monkeypatch.delenv("GITM_VLLM_NVTX", raising=False)
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    monkeypatch.setenv("GITM_VLLM_EXTRA_JSON", '{"enable_layerwise_nvtx_tracing": true}')
+    seen, (opening, *_rest) = _engines_with_nvtx(tmp_path, monkeypatch)
+    fallback = opening.gitm_unlabelled_rebuild_fn(opening)
+    later = fallback.gitm_traced_rebuild_fn(fallback)
+    assert not fallback.gitm_labelled and not later.gitm_labelled
+    assert [s[0] for s in seen[-2:]] == [False, False]
 
 
 def test_layer_labels_can_be_opted_into_on_amd(tmp_path, monkeypatch):

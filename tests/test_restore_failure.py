@@ -792,6 +792,135 @@ def test_a_failed_opening_run_stops_the_run_instead_of_ranking_a_fragment(tmp_pa
     assert (Path(out["run_dir"]) / "report.md").exists()
 
 
+def _labelled_opening(tmp_path, monkeypatch, *, unlabelled_fails: bool,
+                      rebuild_fails: bool = False, empty: bool = False,
+                      hook: bool = True):
+    """A run whose labelled opening engine hangs; ``unlabelled_fails`` decides
+    whether the engine rebuilt without layer ranges hangs too, ``rebuild_fails``
+    whether it can be built at all, ``empty`` whether the trace holds no
+    kernels, and ``hook`` whether the engine has an unlabelled rebuild hook."""
+    from gitm.agents.policy import RankedCandidate
+
+    paths: list = []
+
+    @contextmanager
+    def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
+        paths.append(str(out_path))
+        trace = _trace(run_id or "r")
+        yield trace.model_copy(update={"events": []}) if empty else trace
+
+    rebuilt: list = []
+
+    class _Engine:
+        gitm_traced = True
+
+        def __init__(self, labelled: bool):
+            self.gitm_labelled = labelled
+
+        def gitm_unlabelled_rebuild_fn(self, old):
+            rebuilt.append("unlabelled")
+            return _Engine(labelled=False)
+
+        def gitm_untraced_rebuild_fn(self, old):
+            rebuilt.append("untraced")
+            return _Engine(labelled=False)
+
+    class _NoHookEngine:
+        gitm_traced = True
+        gitm_labelled = True
+
+        def gitm_untraced_rebuild_fn(self, old):
+            rebuilt.append("untraced")
+            return _Engine(labelled=False)
+
+    holder: dict = {}
+
+    class _Runner2(_Runner):
+        engine = _Engine(labelled=True) if hook else _NoHookEngine()
+
+        def __call__(self) -> dict:
+            live = holder.get("engine", self.engine)
+            if live.gitm_labelled or unlabelled_fails:
+                raise TimeoutError("RPC call to sample_tokens timed out")
+            return {"events": 1}
+
+    def swap(old, build):
+        if rebuild_fails:
+            return None, "RuntimeError: HIP out of memory"
+        new = build(old)
+        holder["engine"] = new
+        return new, None
+
+    monkeypatch.setattr(loop, "capture", fake_capture)
+    monkeypatch.setattr(loop, "sync_device", lambda: None)
+    monkeypatch.setattr(loop, "_swap_engine", swap)
+    monkeypatch.setattr(loop, "select_interventions", lambda *a, **kw: [
+        RankedCandidate(spec=_spec("a", 1), predicted_delta=0.05)])
+    monkeypatch.setattr(loop, "apply_intervention", lambda *a, **kw: ApplyResult(
+        True, rolled_back=True, measured_delta=-0.01))
+    monkeypatch.setattr(loop, "autoresearch", lambda *a, **kw: loop.AutoresearchRun(
+        bottleneck_class="idle_stall", results=[], target=None))
+    monkeypatch.setattr(LiveEngineApplicator, "_shutdown", staticmethod(lambda e: None))
+    monkeypatch.setattr(loop, "get_factory", lambda w: lambda cfg: _Runner2())
+    out = loop.run_loop(loop.LoopConfig(workload="vllm-decode", budget="5h",
+                                        scratch=str(tmp_path)))
+    items = json.loads((Path(out["run_dir"]) / "degradations.json").read_text())["items"]
+    tracing_path = Path(out["run_dir"]) / "tracing.json"
+    tracing = json.loads(tracing_path.read_text()) if tracing_path.exists() else None
+    return out, paths, rebuilt, items, tracing
+
+
+def test_a_failed_labelled_opening_run_is_captured_again_by_name(tmp_path, monkeypatch):
+    """Layer ranges are how a kernel gets its identity from the trace. Two Kimi
+    K2.5 runs at TP8 hung at the first labelled decode; a run like that now
+    rebuilds the engine without them and captures again, instead of stopping."""
+    out, paths, rebuilt, items, tracing = _labelled_opening(
+        tmp_path, monkeypatch, unlabelled_fails=False)
+    assert rebuilt[0] == "unlabelled"
+    # A fresh trace: the failed fragment never mixes into the one used.
+    assert len(paths) >= 2 and paths[1].endswith("-unlabelled.jsonl") and paths[0] != paths[1]
+    assert not out["summary"].get("engine_lost")
+    identity = [d for d in items if d["stage"] == "trace.identity"]
+    assert identity and "sample_tokens" in identity[0]["reason"]
+    assert "kernel-name" in identity[0]["used"]
+    assert tracing["swaps"][0]["when"] == "after the labelled opening run failed"
+    assert not any(d["stage"] == "workload.runner" for d in items)
+
+
+def test_a_run_whose_unlabelled_capture_fails_too_still_stops(tmp_path, monkeypatch):
+    out, paths, rebuilt, items, _ = _labelled_opening(
+        tmp_path, monkeypatch, unlabelled_fails=True)
+    assert rebuilt == ["unlabelled"]
+    assert "opening workload run failed" in out["summary"]["engine_lost"]
+    assert any(d["stage"] == "workload.runner" for d in items)
+
+
+def test_a_failed_rebuild_is_on_record_when_the_trace_is_empty(tmp_path, monkeypatch):
+    """An empty trace returns early, before the end-of-run tracing.json, so the
+    fallback is written as it happens, and the diagnostic says why recovery
+    failed rather than only why the labelled run did."""
+    out, _, _, _, tracing = _labelled_opening(
+        tmp_path, monkeypatch, unlabelled_fails=True, rebuild_fails=True, empty=True)
+    assert out["summary"]["status"] == "no_data"
+    assert tracing["swaps"][0]["error"] == "RuntimeError: HIP out of memory"
+    assert "sample_tokens" in out["summary"]["diagnostic"]
+    assert "HIP out of memory" in out["summary"]["diagnostic"]
+
+
+def test_a_labelled_engine_without_the_hook_stops_and_says_why(tmp_path, monkeypatch):
+    """The fallback needs gitm_unlabelled_rebuild_fn. A labelled engine without
+    it stops as before this fallback existed: one capture, no identity
+    degradation, and the reason names the missing hook."""
+    out, paths, rebuilt, items, tracing = _labelled_opening(
+        tmp_path, monkeypatch, unlabelled_fails=False, hook=False)
+    lost = out["summary"]["engine_lost"]
+    assert "opening workload run failed" in lost
+    assert lost.endswith("(labelled engine, no unlabelled rebuild hook)")
+    assert not any(d["stage"] == "trace.identity" for d in items)
+    assert len(paths) == 1
+    assert rebuilt == [] and tracing is None
+
+
 def test_a_callers_engine_is_not_released_when_no_runner_was_available(tmp_path, monkeypatch):
     """No workload runner at all (the embedded path) is not a failed run on the
     engine: the caller's engine stays theirs and the run goes on."""
@@ -834,3 +963,51 @@ def test_a_callers_runner_keeps_its_engine_when_the_opening_run_fails(tmp_path, 
                                         workload_runner=_CallersRunner()))
     assert released == []
     assert "opening workload run failed" in out["summary"]["engine_lost"]
+
+
+def test_a_callers_labelled_engine_is_not_swapped_when_the_opening_run_fails(
+        tmp_path, monkeypatch):
+    """Review finding on #269: the unlabelled fallback shuts the old engine down
+    before rebuilding it. A labelled engine the caller passed in is theirs, so
+    the run stops on one capture instead, the engine is neither rebuilt nor
+    released, and the reason says why there was no fallback."""
+    paths: list = []
+
+    @contextmanager
+    def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
+        paths.append(str(out_path))
+        yield _trace(run_id or "r")
+
+    rebuilt: list = []
+
+    class _LabelledEngine:
+        gitm_traced = True
+        gitm_labelled = True
+
+        def gitm_unlabelled_rebuild_fn(self, old):
+            rebuilt.append("unlabelled")
+            return object()
+
+    class _CallersRunner(_Runner):
+        engine = _LabelledEngine()
+
+        def __call__(self) -> dict:
+            raise TimeoutError("RPC call to sample_tokens timed out")
+
+    def swap(old, build):
+        rebuilt.append("swap")
+        return build(old), None
+
+    released: list = []
+    monkeypatch.setattr(loop, "capture", fake_capture)
+    monkeypatch.setattr(loop, "sync_device", lambda: None)
+    monkeypatch.setattr(loop, "_swap_engine", swap)
+    monkeypatch.setattr(LiveEngineApplicator, "_shutdown", staticmethod(released.append))
+    out = loop.run_loop(loop.LoopConfig(budget="5h", scratch=str(tmp_path),
+                                        workload_runner=_CallersRunner()))
+    lost = out["summary"]["engine_lost"]
+    assert released == [] and rebuilt == []
+    assert len(paths) == 1
+    assert "opening workload run failed" in lost
+    assert lost.endswith("(labelled engine the caller owns, not rebuilt without layer ranges)")
+    assert not (Path(out["run_dir"]) / "tracing.json").exists()

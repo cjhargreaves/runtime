@@ -182,7 +182,19 @@ Only one engine is ever on the GPU. Parallel mode, where both are resident, is u
 
 **Traced engines name each kernel's layer and op.** The opening capture and each re-trace are built with vLLM's layerwise NVTX ranges (`enable_layerwise_nvtx_tracing`), so a kernel carries the module it ran in. By name alone, library GEMMs (cuBLAS, hipBLASLt) and MLA attention map to no op: the first Kimi K2.5 run left 71% of its launches unmodelled and could target nothing. vLLM 0.30 emits the ranges only from its V1 model runner, so traced engines run it (unless `VLLM_USE_V2_MODEL_RUNNER` is set); its V2 default accepts the flag and ignores it. The ranges cost host time on every module call, so A/B engines never carry them and keep vLLM's default runner. `GITM_VLLM_NVTX=0` turns them off.
 
-**Off by default on AMD.** Two Kimi K2.5 runs on MI355X with the labels on hung at the first traced decode: rocprofiler reported stuck signals, kernels stopped after 37 s, and vLLM timed out. The labels did arrive, with correct module names. Which part hangs (marker tracing, per-call HIP API tracing, the roctx shim or the V1 runner) is not isolated yet. `GITM_VLLM_NVTX=1` opts in.
+**On for AMD too, with a fallback.** On AMD the ranges are rocTX, collected through rocprofiler-sdk, the twin of NVTX through CUPTI. On MI355X they were checked against untraced references (Qwen2.5-0.5B and Qwen3.6-35B-A3B):
+- outputs were unchanged token for token;
+- the collector's kernel inventory was complete;
+- no labelled engine hung, at TP1 or TP2.
+
+Without them, an opening trace mapped 35% of kernel time to a graph op instead of 81%, and the loop could target 1 op instead of 5: hipBLASLt's `Cijk_` GEMMs name no projection.
+
+Two Kimi K2.5 runs at TP8 did hang at the first labelled decode, and the cause is not isolated. So when a labelled opening run fails, the loop doesn't stop:
+- it rebuilds the engine without the ranges and captures again into a fresh trace;
+- it records `trace.identity` (kernels identified by name) and the swap in `tracing.json`;
+- every later re-trace in the run stays unlabelled.
+
+`GITM_VLLM_NVTX=0` skips the ranges from the start.
 
 **Failures don't freeze or crash the run.**
 - **A hang:** a build or decode that runs past its deadline is killed (`GITM_BUILD_TIMEOUT_S`, default 3600; `GITM_DECODE_TIMEOUT_S`, default 1800). If killing frees nothing, the call is abandoned 60 s later.

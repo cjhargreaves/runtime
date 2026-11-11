@@ -477,13 +477,14 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
                               engine people run. Set it only to make builds
                               faster (no compile or graph capture).
         GITM_VLLM_NVTX        "0" -> traced engines skip vLLM's layerwise NVTX
-                              ranges (default on for NVIDIA, off for AMD, where
-                              the opening decode hung with them on; "1" opts in). Without them a kernel is
-                              identified by its name alone, and library GEMMs
-                              and MLA attention map to no op. Traced engines run
-                              vLLM's V1 model runner for it (V2 ignores the flag)
+                              ranges (rocTX on AMD); on by default for both
+                              vendors. Without them a kernel is identified by
+                              its name alone, and library GEMMs and MLA
+                              attention map to no op. Traced engines run vLLM's
+                              V1 model runner for it (V2 ignores the flag)
                               unless VLLM_USE_V2_MODEL_RUNNER is set. A/B engines
-                              never carry the ranges.
+                              never carry the ranges. If a labelled opening run
+                              fails, the loop captures again without them.
 
         GITM_VLLM_MAX_MODEL_LEN / GITM_VLLM_TP / GITM_VLLM_ENABLE_EP /
         GITM_VLLM_TRUST_REMOTE_CODE / GITM_VLLM_EXTRA_JSON
@@ -599,6 +600,10 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     # ids of engines built and not yet shut down. In parallel restart mode two
     # are live at once, sharing this process's distributed state.
     live_engines: set[int] = set()
+    # Set once a labelled traced engine has failed and the loop fell back to an
+    # unlabelled one (_unlabelled_rebuild): every later re-trace stays
+    # unlabelled, so the run never walks into the same failure twice.
+    labels_dropped = {"off": False}
 
     def _shutdown_engine(engine: Any) -> None:
         live_engines.discard(id(engine))
@@ -743,17 +748,19 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         # chose a runner. It only explains where time goes; keep or rollback is
         # decided on untraced engines, which keep vLLM's default.
         #
-        # Off by default on AMD. Two Kimi K2.5 runs on MI355X with the labels on
-        # hung at the first traced decode: rocprofiler logged ~1000 stuck-signal
-        # warnings, kernels stopped after 37 s, and vLLM timed out sample_tokens.
-        # The labels themselves arrived (30k markers per rank, correct module
-        # names); what hangs is not isolated yet (marker tracing, per-call HIP
-        # API tracing, the roctx shim or the V1 runner). GITM_VLLM_NVTX=1 opts in.
-        nvtx_default = "0" if injection.active_vendor() == "amd" else "1"
-        nvtx = (traced and tracing
-                and os.environ.get("GITM_VLLM_NVTX", nvtx_default) != "0")
+        # On for AMD as well (rocTX through rocprofiler-sdk). If a labelled
+        # opening run fails, the loop rebuilds this engine without the ranges
+        # (gitm_unlabelled_rebuild_fn), captures again, and records that kernels
+        # were identified by name. GITM_VLLM_NVTX=0 skips the ranges outright.
+        # The measurements behind this: docs/loop.md, "On for AMD too".
+        nvtx = (traced and tracing and not labels_dropped["off"]
+                and os.environ.get("GITM_VLLM_NVTX", "1") != "0")
         if nvtx:
             build_kwargs = {**build_kwargs, "enable_layerwise_nvtx_tracing": True}
+        elif traced and labels_dropped["off"]:
+            # Off for good, even when GITM_VLLM_EXTRA_JSON asked for the ranges:
+            # the fallback must not rebuild the engine that just failed.
+            build_kwargs = {**build_kwargs, "enable_layerwise_nvtx_tracing": False}
         runner = ({"VLLM_USE_V2_MODEL_RUNNER": "0"}
                   if nvtx and "VLLM_USE_V2_MODEL_RUNNER" not in os.environ else {})
         with (injection.nvtx_env() if nvtx else contextlib.nullcontext() if traced
@@ -766,6 +773,7 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         live_engines.add(id(engine))
         engine.gitm_llm_kwargs = dict(kwargs)
         engine.gitm_traced = traced and tracing
+        engine.gitm_labelled = bool(build_kwargs.get("enable_layerwise_nvtx_tracing"))
         engine.gitm_shutdown_fn = _shutdown_engine
         engine.gitm_activate_fn = _activate_engine
         for name, fn in hooks.items():
@@ -968,6 +976,16 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
             timeout_s=_timeout_s("GITM_SLEEP_TIMEOUT_S", 900.0),
             pids=lambda: set(getattr(engine, "gitm_worker_pids", ()) or ()))
 
+    def _unlabelled_rebuild(old_engine: Any) -> Any:
+        """The same traced engine without vLLM's layer ranges, for the rest of the run.
+
+        The fallback when a labelled traced engine fails (the loop calls it after
+        a labelled opening run raises): the collector still records every kernel,
+        which it can then identify only by name.
+        """
+        labels_dropped["off"] = True
+        return _traced_rebuild(old_engine)
+
     # Expose the live engine + its A/B hooks so the loop can (a) sample scheduler
     # stats and (b) run the Phase-4 decode-throughput A/B on it. ``run.engine`` is
     # picked up as ``cfg.engine``; the loop reads ``gitm_throughput_fn`` /
@@ -988,6 +1006,7 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         gitm_baseline_restart_fn=_baseline_restart,
         gitm_traced_rebuild_fn=_traced_rebuild,
         gitm_untraced_rebuild_fn=_baseline_restart,
+        gitm_unlabelled_rebuild_fn=_unlabelled_rebuild,
     )
     for name, fn in hooks.items():
         setattr(llm, name, fn)

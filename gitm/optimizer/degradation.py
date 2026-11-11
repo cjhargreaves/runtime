@@ -78,6 +78,11 @@ BUDGET_SPENT = "budget.spent"
 #: The trace held no kernels, so nothing was measured. Unreliable by
 #: definition: without it a run that measured nothing summarised as clean.
 TRACE_EMPTY = "trace.empty"
+#: Kernels were identified by name, not by the trace's layer ranges: the
+#: labelled opening engine failed and the capture was taken again without them.
+#: Library GEMMs (hipBLASLt, cuBLAS) and MLA attention name no op, so the
+#: residuals and the ranking see fewer ops than the run has.
+TRACE_IDENTITY = "trace.identity"
 
 # Artifacts a degradation can rest under. ``ab`` is the one history keys on.
 AFFECTS_RESIDUALS = "residuals"

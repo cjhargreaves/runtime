@@ -67,6 +67,7 @@ from gitm.optimizer.degradation import (
     RESTART_FALLBACK,
     TOKENS,
     TRACE_EMPTY,
+    TRACE_IDENTITY,
     UNRELIABLE,
     WORKLOAD_RUNNER,
     Degradation,
@@ -1259,24 +1260,68 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
     # Sample the engine scheduler (queue depth, batch occupancy, preemptions)
     # over the same window as the CUPTI capture — engine-level telemetry the GPU
     # trace can't see. A no-op when no engine is attached (empty series).
-    run_out: Any = None
-    runner_s: float | None = None
-    # The runner ran and raised with a live engine under it: unlike a runner
-    # that was never available, this leaves no measured baseline to A/B against.
-    run_failed_on_engine = False
-    with (
-        capture(trace_path, workload_id=workload, run_id=run_id) as trace,
-        sample_scheduler_stats(cfg.engine) as sched_stats,
-    ):
-        if runner is not None:
-            _t_run = time.perf_counter()
-            try:
-                run_out = runner()
-                sync_device()  # ensure all kernels land in the trace before stop
-            except Exception as exc:
-                runner_error = f"workload run failed: {exc}"
-                run_failed_on_engine = cfg.engine is not None
-            runner_s = time.perf_counter() - _t_run
+    def _opening_capture(path: Path) -> tuple[Any, Any, Any, float | None, str | None, bool]:
+        """One capture of the opening run: ``(trace, sched_stats, run_out,
+        runner_s, error, failed_on_engine)``. ``failed_on_engine``: the runner
+        ran and raised with a live engine under it, which, unlike a runner that
+        was never available, leaves no measured baseline to A/B against."""
+        out: Any = None
+        took: float | None = None
+        error: str | None = None
+        failed = False
+        with (
+            capture(path, workload_id=workload, run_id=run_id) as tr,
+            sample_scheduler_stats(cfg.engine) as stats,
+        ):
+            if runner is not None:
+                t0 = time.perf_counter()
+                try:
+                    out = runner()
+                    sync_device()  # ensure all kernels land in the trace before stop
+                except Exception as exc:
+                    error = f"workload run failed: {exc}"
+                    failed = cfg.engine is not None
+                took = time.perf_counter() - t0
+        return tr, stats, out, took, error, failed
+
+    trace, sched_stats, run_out, runner_s, run_error, run_failed_on_engine = (
+        _opening_capture(trace_path))
+    runner_error = run_error or runner_error
+    # A labelled engine that fails is not the end of the run. Layer ranges are
+    # how kernels get an identity from the trace instead of their names (two
+    # Kimi K2.5 runs at TP8 on MI355X hung at the first labelled decode, cause
+    # not isolated). Rebuild this engine without them and capture again into a
+    # fresh trace, so the failed fragment never mixes into the one used.
+    opening_swaps: list[dict[str, Any]] = []
+    unlabelled = getattr(cfg.engine, "gitm_unlabelled_rebuild_fn", None)
+    labelled_failed = run_failed_on_engine and getattr(cfg.engine, "gitm_labelled", False)
+    # No hook means no fallback: the run stops below, and its reason says so.
+    labelled_without_hook = labelled_failed and not callable(unlabelled)
+    # The swap shuts the old engine down, so it only replaces an engine this run
+    # built. A caller's engine is left alone, as on every other failure path.
+    labelled_callers_engine = labelled_failed and callable(unlabelled) and not engine_built_here
+    if labelled_failed and callable(unlabelled) and engine_built_here:
+        labelled_error = runner_error
+        new_engine, err = _swap_engine(cfg.engine, unlabelled)
+        opening_swaps.append({"when": "after the labelled opening run failed",
+                              "to": "traced, without layer ranges", "error": err})
+        if new_engine is None:
+            # _swap_engine already shut the failed engine down.
+            engine_built_here = False
+            runner_error = f"{labelled_error}; rebuilding it without layer ranges failed: {err}"
+        else:
+            cfg.engine = new_engine
+            degradations.record(
+                TRACE_IDENTITY,
+                used="kernel-name classification (opening re-captured without layer ranges)",
+                reason=f"the labelled opening run failed: {labelled_error}",
+                severity=APPROXIMATE, affects=(AFFECTS_RESIDUALS, AFFECTS_RANKING))
+            trace_path = traces_dir(cfg.scratch) / f"{run_id}-unlabelled.jsonl"
+            trace, sched_stats, run_out, runner_s, runner_error, run_failed_on_engine = (
+                _opening_capture(trace_path))
+        # Written now, not only at the end: a run whose trace comes back empty
+        # returns early, and this is the only record of the fallback.
+        (run_dir / "tracing.json").write_text(json.dumps({"swaps": opening_swaps}, indent=2))
     if runner_error is not None:
         # Carried on every path, not only the no-data one: a runner that failed
         # part-way still leaves kernels, and residuals, deviations and an A/B
@@ -1675,7 +1720,7 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
     # the first one; otherwise the first A/B would compare a traced baseline with
     # an untraced candidate and credit the candidate with the tracer's overhead.
     # One extra engine build, once.
-    tracing_swaps: list[dict[str, Any]] = []
+    tracing_swaps: list[dict[str, Any]] = list(opening_swaps)
     early_engine_lost: str | None = None
     if run_failed_on_engine:
         # The opening run failed on the live engine, so no baseline was measured
@@ -1685,6 +1730,11 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         # engine and carried on into an hours-long Phase 4. Stop instead, with
         # the report saying why.
         early_engine_lost = f"the opening workload run failed: {runner_error}"
+        if labelled_without_hook:
+            early_engine_lost += " (labelled engine, no unlabelled rebuild hook)"
+        elif labelled_callers_engine:
+            early_engine_lost += (" (labelled engine the caller owns, not rebuilt"
+                                  " without layer ranges)")
         degradations.record(
             ENGINE_LOST, used="no live A/B (predict-only)",
             reason=early_engine_lost, severity=APPROXIMATE,
