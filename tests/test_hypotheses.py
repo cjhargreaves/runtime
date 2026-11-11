@@ -24,6 +24,7 @@ from gitm.agents.hypotheses import (
     H002,
     HypothesisProposer,
     Workload,
+    _env_on,
     mxfp4_variant,
 )
 from gitm.agents.policy import Policy
@@ -483,6 +484,21 @@ def test_h001_refuses_an_nvfp4_baseline_on_mi355x():
     assert proposer.skipped == [("H-001", "NVFP4 MoE on ROCm at vLLM v0.29.0 runs the "
                                  "Triton emulation (experts/nvfp4_emulation_moe.py), "
                                  "which the planner does not price")]
+
+
+def test_h001_names_nvfp4_before_the_aiter_flags():
+    """NVFP4 is refused for its own reason even with AITER off, not as an MXFP4
+    emulation it isn't."""
+    k26 = replace(_k25(batch=128, kv_len=1024, serving={"VLLM_ROCM_USE_AITER": "0"}),
+                  model="kimi-k2.6", spec=load_spec("kimi-k2.6"))
+    assert H001.applies(k26).startswith("NVFP4 MoE on ROCm")
+
+
+def test_an_explicit_none_env_reads_as_unset():
+    """vLLM never sees a None, so it is the default, not the string "none"."""
+    for name, default in (("VLLM_ROCM_USE_AITER", "False"), ("VLLM_ROCM_USE_AITER_MLA", "True")):
+        w = _k25(serving={name: None})
+        assert _env_on(w, name, default) is (default == "True")
 
 
 # ── the proposal path ────────────────────────────────────────────────────────

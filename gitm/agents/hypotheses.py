@@ -187,12 +187,6 @@ def _effect(
 _MLP_OPS = ("moe_routed", "moe_shared", "mlp_gate_up", "mlp_down")
 
 
-def _h001_env_on(w: Workload, name: str, default: str) -> bool:
-    """vLLM's own bool parse (envs.py:1235-1237); ``None`` in ``serving`` is unset."""
-    value = w.serving.get(name)
-    return str(default if value is None else value).lower() in ("true", "1")
-
-
 def _h001_applies(w: Workload) -> str | None:
     fmt = quant_format(w.spec.dtype_for("moe_routed", w.spec.expert_dtype))
     if fmt is None or fmt.name not in ("nvfp4", "int4_g32"):
@@ -205,15 +199,19 @@ def _h001_applies(w: Workload) -> str | None:
     if w.hw.arch != "cdna4":
         return (f"MXFP4 (Quark OCP-MX) MoE emulates on {w.hw.arch or 'unknown'}: "
                 "the only native W4A4 backend is AITER on gfx950")
+    # resolve_execution refuses this (roofline._UNSUPPORTED); say so before predict raises.
+    if fmt.name == "nvfp4":
+        return ("NVFP4 MoE on ROCm at vLLM v0.29.0 runs the Triton emulation "
+                "(experts/nvfp4_emulation_moe.py), which the planner does not price")
     # AiterExperts also needs is_fused_moe_enabled(), both flags (rocm_aiter_moe.py:
     # 451-453; _aiter_ops.py:1892-1893).
     for flag, default in (("VLLM_ROCM_USE_AITER", "False"), ("VLLM_ROCM_USE_AITER_MOE", "True")):
-        if not _h001_env_on(w, flag, default):
+        if not _env_on(w, flag, default):
             return (f"{flag} is off, so vLLM v0.29.0 emulates MXFP4 MoE even on gfx950; "
                     "the prediction is for AITER")
     # Fusion makes 385 experts, top-9 (routed_experts.py:987-993), served by a kernel
     # family the planner does not model (aiter/fused_moe.py:2005-2022).
-    if _h001_env_on(w, "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "False"):
+    if _env_on(w, "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "False"):
         return ("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS is on, so vLLM v0.29.0 runs "
                 "385 experts with top-9 on another AITER kernel family; the prediction "
                 "is for 384 experts with top-8")
@@ -236,10 +234,6 @@ def _h001_applies(w: Workload) -> str | None:
         return ("VLLM_DISABLED_KERNELS turns off AiterMxfp4LinearKernel, so the shared "
                 "expert and dense layer 0 run the emulation linear; the prediction is "
                 "for AITER")
-    # resolve_execution refuses this (roofline._UNSUPPORTED); say so before predict raises.
-    if fmt.name == "nvfp4":
-        return ("NVFP4 MoE on ROCm at vLLM v0.29.0 runs the Triton emulation "
-                "(experts/nvfp4_emulation_moe.py), which the planner does not price")
     return None
 
 
@@ -354,8 +348,10 @@ _AITER_MIN_MLA_HEADS = 16
 
 
 def _env_on(w: Workload, name: str, default: str) -> bool:
-    """On for "1" or "true" in any case, as vLLM reads a boolean env var (envs.py:1235-1237)."""
-    return str(w.serving.get(name, default)).lower() in ("1", "true")
+    """On for "1" or "true" in any case, as vLLM reads a boolean env var (envs.py:1235-1237).
+    ``None`` in ``serving`` is unset."""
+    value = w.serving.get(name)
+    return str(default if value is None else value).lower() in ("1", "true")
 
 
 def _cdna4_refusal(w: Workload) -> str | None:
