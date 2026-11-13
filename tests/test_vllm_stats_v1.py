@@ -36,6 +36,13 @@ def test_reads_v1_stats_object():
     assert s.batch_occupancy == 3 / 256  # occupancy derived from V1 num_running
 
 
+def test_v1_stats_object_gives_the_per_scheduler_occupancy():
+    """In-process V1 reports running through make_stats(), not a running queue;
+    the cap is still judged, so a full cache can still argue for cache room."""
+    s = read_scheduler_stats(_v1_engine(running=99, waiting=506, cache=1.0, max_seqs=1024))
+    assert s.max_scheduler_occupancy == 99 / 1024
+
+
 def test_none_engine_still_none():
     assert read_scheduler_stats(None) is None
 
@@ -290,6 +297,56 @@ def test_counts_sum_across_engines_and_cache_takes_the_highest():
     ]))
     assert s.num_running == 40
     assert s.gpu_cache_usage == 0.9
+
+
+def test_a_cap_is_judged_per_engine_from_metrics():
+    """Two data-parallel engines at 30 and 30 under a cap of 32: the sum (60)
+    is past the cap, but neither engine reached it."""
+    engine = _offline_engine([
+        _metric("vllm:num_requests_running", 30.0, engine="0"),
+        _metric("vllm:num_requests_running", 30.0, engine="1"),
+    ], max_seqs=32)
+    assert read_scheduler_stats(engine).max_scheduler_occupancy == 30 / 32
+
+
+def test_cache_beside_the_queue_is_paired_per_engine_from_metrics():
+    """Engine 0 has the full cache and nothing waiting; engine 1 has the queue
+    and room. The fullest cache *with work waiting* is engine 1's, not 1.0."""
+    s = read_scheduler_stats(_offline_engine([
+        _metric("vllm:num_requests_waiting", 0.0, engine="0"),
+        _metric("vllm:kv_cache_usage_perc", 1.0, engine="0"),
+        _metric("vllm:num_requests_waiting", 50.0, engine="1"),
+        _metric("vllm:kv_cache_usage_perc", 0.4, engine="1"),
+    ]))
+    assert s.gpu_cache_usage == 1.0 and s.num_waiting == 50
+    assert s.cache_usage_while_waiting == 0.4
+
+
+def test_engines_that_cannot_be_paired_leave_cache_beside_queue_unknown():
+    s = read_scheduler_stats(_offline_engine([
+        _metric("vllm:num_requests_waiting", 50.0, engine="1"),
+        _metric("vllm:kv_cache_usage_perc", 1.0, engine="0"),
+    ]))
+    assert s.cache_usage_while_waiting is None
+
+
+def test_one_engine_pairs_its_own_totals():
+    s = read_scheduler_stats(_v1_engine(running=3, waiting=12, cache=0.87))
+    assert s.cache_usage_while_waiting == 0.87
+    assert read_scheduler_stats(_v1_engine(running=3, waiting=0, cache=0.87)
+                                ).cache_usage_while_waiting is None
+
+
+def test_cache_beside_the_queue_is_paired_per_scheduler():
+    def sch(waiting, cache):
+        blocks = SimpleNamespace(num_total_gpu_blocks=100,
+                                 get_num_free_gpu_blocks=lambda: round(100 * (1 - cache)))
+        return SimpleNamespace(running=[0] * 10, waiting=[0] * waiting, swapped=[],
+                               block_manager=blocks)
+
+    engine = SimpleNamespace(scheduler=[sch(0, 1.0), sch(50, 0.4)],
+                             scheduler_config=SimpleNamespace(max_num_seqs=256))
+    assert read_scheduler_stats(engine).cache_usage_while_waiting == 0.4
 
 
 def test_a_direct_scheduler_read_still_wins():

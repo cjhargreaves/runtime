@@ -47,6 +47,16 @@ class SchedulerSample:
     gpu_cache_usage: float | None = None  # KV-cache blocks used / total, 0..1
     cpu_cache_usage: float | None = None
     batch_occupancy: float | None = None  # num_running / max_num_seqs, 0..1
+    #: The fullest single scheduler, running / max_num_seqs. ``batch_occupancy``
+    #: averages schedulers, so 64 and 16 under a cap of 64 read 0.625 there
+    #: while one of them is at its cap; this reads 1.0.
+    max_scheduler_occupancy: float | None = None
+    #: The fullest KV cache among the schedulers (or engines) that had work
+    #: waiting, each cache read beside its own queue. ``gpu_cache_usage`` is the
+    #: highest of all and ``num_waiting`` a sum, so pairing those two would join
+    #: one engine's full cache to another's queue. ``None`` when nothing waited
+    #: or the per-engine pairs could not be read.
+    cache_usage_while_waiting: float | None = None
 
 
 @dataclass
@@ -82,6 +92,15 @@ class SchedulerStatsSummary:
     #: of 17, not 32). ``None`` without a capacity to bound against.
     mean_bounded_inflight: float | None = None
     max_num_seqs: int | None = None
+    #: The fullest the KV cache got in a sample that also had requests waiting.
+    #: The two peaks above can come from different moments (a queue during
+    #: prefill, a full cache after it drained); this one says whether waiting
+    #: work and a full cache happened together. ``None`` when no sample had both.
+    peak_cache_usage_while_waiting: float | None = None
+    #: The fullest any one scheduler got against ``max_num_seqs`` (1.0 = a cap
+    #: was reached). ``None`` when the cap, or a per-scheduler count, could not
+    #: be read.
+    peak_batch_occupancy: float | None = None
 
 
 # SLO defaults for goodput. Serving-shaped starting points, not tuned: a request
@@ -366,16 +385,57 @@ def _metrics_scheduler_stats(engine: Any) -> dict[str, Any]:
     except Exception:
         return {}
     sums: dict[str, float] = {}
+    running_each: list[int] = []
+    by_engine: dict[Any, dict[str, float]] = {}
     for m in metrics or ():
         field_name = _METRIC_FIELDS.get(getattr(m, "name", None))
         value = getattr(m, "value", None)
         if field_name is None or isinstance(value, bool) or not isinstance(value, int | float):
             continue
+        if field_name == "num_running":
+            running_each.append(int(value))
+        if field_name in ("num_waiting", "gpu_cache_usage"):
+            labels = getattr(m, "labels", None)
+            key = tuple(sorted(labels.items())) if isinstance(labels, dict) else None
+            by_engine.setdefault(key, {})[field_name] = value
         if field_name == "gpu_cache_usage":
             sums[field_name] = max(sums.get(field_name, 0.0), float(value))
         else:
             sums[field_name] = sums.get(field_name, 0.0) + value
-    return {k: (v if k == "gpu_cache_usage" else int(v)) for k, v in sums.items()}
+    out: dict[str, Any] = {k: (v if k == "gpu_cache_usage" else int(v)) for k, v in sums.items()}
+    if running_each:
+        out[_RUNNING_EACH] = running_each
+    if by_engine:
+        # A pair per engine label set, or none: an engine missing either half
+        # leaves the pairing unknown rather than half-read. Several engines
+        # that cannot be paired report [], so no caller falls back to the totals.
+        pairs = [(float(e["gpu_cache_usage"]), int(e["num_waiting"])) for e in by_engine.values()
+                 if "gpu_cache_usage" in e and "num_waiting" in e]
+        if len(pairs) == len(by_engine):
+            out[_CACHE_WAITING_EACH] = pairs
+        elif len(by_engine) > 1:
+            out[_CACHE_WAITING_EACH] = []
+    return out
+
+
+#: Not a sample field: each scheduler's (or engine's) own running count, so a
+#: cap can be judged per scheduler instead of against a sum.
+_RUNNING_EACH = "running_each"
+#: Not a sample field: each scheduler's (or engine's) (cache usage, waiting).
+_CACHE_WAITING_EACH = "cache_waiting_each"
+
+
+def _cache_while_waiting(pairs: list[tuple[float, int]] | None, num_waiting: int | None,
+                         ) -> float | None:
+    """The fullest cache among the pairs with work waiting, or ``None``.
+
+    The pairs are used only when their queues add up to the sample's, which
+    says they were read from the same source as the total.
+    """
+    if not pairs or num_waiting is None or sum(w for _, w in pairs) != num_waiting:
+        return None
+    hot = [c for c, w in pairs if w]
+    return max(hot) if hot else None
 
 
 #: Where an engine object keeps vLLM's config, across versions and wrappers:
@@ -432,12 +492,17 @@ def read_scheduler_stats(engine: Any, *, t_ns: int = 0) -> SchedulerSample | Non
     schedulers = _schedulers(engine)
     sample = SchedulerSample(t_ns=t_ns)
     saw_any = False
+    running_each: list[int] = []
+    cache_waiting_each: list[tuple[float, int]] = []
 
     if schedulers:
         # Sum each depth across schedulers, but only report a field if at least
         # one scheduler exposed it (a missing attr must not read as 0).
         totals: dict[str, int] = {}
         for sch in schedulers:
+            r = _len_or_none(getattr(sch, "running", None))
+            if r is not None:
+                running_each.append(r)
             for field_name, attr, is_len in (
                 ("num_running", "running", True),
                 ("num_waiting", "waiting", True),
@@ -460,19 +525,50 @@ def read_scheduler_stats(engine: Any, *, t_ns: int = 0) -> SchedulerSample | Non
 
         # vLLM V1: fill running / waiting / cache from the scheduler's stat object
         # where the VO deques weren't exposed (they read empty on V1)
+        v1_running_each: list[int] = []
         for sch in schedulers:
-            for field_name, val in _v1_scheduler_stats(sch).items():
+            v1 = _v1_scheduler_stats(sch)  # once: V1's make_stats() resets counters
+            if "num_running" in v1:
+                v1_running_each.append(v1["num_running"])
+            w = _len_or_none(getattr(sch, "waiting", None))
+            w = v1.get("num_waiting") if w is None else w
+            c = _gpu_cache_usage(sch)
+            c = v1.get("gpu_cache_usage") if c is None else c
+            if w is not None and c is not None:
+                cache_waiting_each.append((c, w))
+            for field_name, val in v1.items():
                 if getattr(sample, field_name) is None:
                     setattr(sample, field_name, val)
                     saw_any = True
+        if len(running_each) != len(schedulers):
+            running_each = v1_running_each
+        if len(cache_waiting_each) != len(schedulers):
+            cache_waiting_each = []
 
     # vLLM's own metrics, for whatever the scheduler objects could not supply.
     # On the offline engine that is all of it: the scheduler is in another
     # process. Only fills gaps, so a direct read where one exists still wins.
-    for field_name, val in _metrics_scheduler_stats(engine).items():
+    metrics = _metrics_scheduler_stats(engine)
+    metrics_running_each = metrics.pop(_RUNNING_EACH, None)
+    if sample.num_running is None and metrics_running_each:
+        running_each = metrics_running_each
+    metrics_cache_waiting = metrics.pop(_CACHE_WAITING_EACH, None)
+    for field_name, val in metrics.items():
         if getattr(sample, field_name) is None:
             setattr(sample, field_name, val)
             saw_any = True
+
+    # Cache beside queue, engine by engine. A single engine has only one of
+    # each, so its totals are already a pair.
+    sample.cache_usage_while_waiting = (
+        _cache_while_waiting(cache_waiting_each, sample.num_waiting)
+        if cache_waiting_each else
+        _cache_while_waiting(metrics_cache_waiting, sample.num_waiting)
+        if metrics_cache_waiting else
+        sample.gpu_cache_usage
+        if (len(schedulers) <= 1 and metrics_cache_waiting is None
+            and sample.num_waiting and sample.gpu_cache_usage is not None)
+        else None)
 
     # Total unfinished — a stable public method on LLMEngine across versions.
     getter = _first_attr(
@@ -497,6 +593,11 @@ def read_scheduler_stats(engine: Any, *, t_ns: int = 0) -> SchedulerSample | Non
             # half-empty engine read as full and silently suppress under_filled.
             capacity = max_seqs * max(len(schedulers), 1)
             sample.batch_occupancy = min(1.0, sample.num_running / capacity)
+            # Judged per scheduler (or per engine, from metrics) only when each
+            # one's count is known and they add up to the total; otherwise
+            # unknown, which keeps the admission advice.
+            if running_each and sum(running_each) == sample.num_running:
+                sample.max_scheduler_occupancy = min(1.0, max(running_each) / max_seqs)
 
     return sample if saw_any else None
 
@@ -616,8 +717,10 @@ def summarize(
     waiting = _vals("num_waiting")
     running = _vals("num_running")
     occ = _vals("batch_occupancy")
+    per_sched = _vals("max_scheduler_occupancy")
     preempt = _vals("preemptions_cumulative")
     cache = _vals("gpu_cache_usage")
+    cache_waiting = _vals("cache_usage_while_waiting")
     swapped = _vals("num_swapped")
     busy = [v for v in _vals("num_unfinished") if v >= 1]
     duration_s = max(samples[-1].t_ns - samples[0].t_ns, 0) / 1e9
@@ -643,6 +746,8 @@ def summarize(
             if busy and max_num_seqs else None
         ),
         max_num_seqs=max_num_seqs,
+        peak_cache_usage_while_waiting=max(cache_waiting) if cache_waiting else None,
+        peak_batch_occupancy=max(per_sched) if per_sched else None,
     )
 
 
