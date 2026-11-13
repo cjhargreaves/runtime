@@ -1,0 +1,325 @@
+// These run against the local dev Postgres (deploy/collector/docker-compose.yml) and are
+// skipped when it is not reachable. Rows are deleted before and after each test (db_probe.h).
+#include <catch2/catch_test_macros.hpp>
+
+#include <memory>
+#include <string>
+
+#include "db.h"
+#include "db_probe.h"
+
+using namespace std::chrono_literals;
+using gitm::Database;
+using gitm::MetricRow;
+
+namespace {
+
+using dbtest::conninfo;
+using dbtest::kTestHost;
+using dbtest::Probe;
+
+struct DbFixture {
+    Probe probe;
+    std::unique_ptr<Database> db;
+    DbFixture() {
+        if (!probe.ok()) return;
+        probe.clean();
+        db = std::make_unique<Database>(conninfo());
+    }
+    ~DbFixture() {
+        if (probe.ok()) probe.clean();
+    }
+};
+
+MetricRow row(const std::string& window_id, const std::string& key, double value) {
+    MetricRow r;
+    r.window_id = window_id;
+    r.host_name = kTestHost;
+    r.sample_ts = std::chrono::system_clock::now();
+    r.key = key;
+    r.value = value;
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("open_window returns a generated uuid and stores the window") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+
+    const auto start = std::chrono::system_clock::now();
+    const auto id = f.db->open_window(kTestHost, start, start + 120s);
+    REQUIRE(id.size() == 36);
+    REQUIRE(f.probe.scalar("SELECT count(*) FROM windows WHERE window_id='" + id + "'") == "1");
+    REQUIRE(f.probe.scalar("SELECT extract(epoch FROM window_end-window_start)::int FROM windows WHERE window_id='" +
+                           id + "'") == "120");
+}
+
+TEST_CASE("two windows get different ids") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const auto t = std::chrono::system_clock::now();
+    REQUIRE(f.db->open_window(kTestHost, t, t + 120s) != f.db->open_window(kTestHost, t + 120s, t + 240s));
+}
+
+TEST_CASE("close_window records the actual end and refreshes updated_at") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+
+    const auto start = std::chrono::system_clock::now();
+    const auto id = f.db->open_window(kTestHost, start, start + 120s);
+    f.db->close_window(id, start + 90s);
+    REQUIRE(f.probe.scalar("SELECT extract(epoch FROM window_end-window_start)::int FROM windows WHERE window_id='" +
+                           id + "'") == "90");
+    REQUIRE(f.probe.scalar("SELECT updated_at >= inserted_at FROM windows WHERE window_id='" + id + "'") == "t");
+}
+
+TEST_CASE("coverage is NULL while a window is open and stored when it closes") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+
+    const auto start = std::chrono::system_clock::now();
+    const auto id = f.db->open_window(kTestHost, start, start + 120s);
+    const std::string where = " FROM windows WHERE window_id='" + id + "'";
+    REQUIRE(f.probe.scalar("SELECT ticks_expected IS NULL AND ticks_taken IS NULL AND ticks_skipped IS NULL AND "
+                           "scrape_failures IS NULL AND batches_dropped IS NULL" + where) == "t");
+
+    gitm::WindowCoverage c;
+    c.ticks_expected = 120;
+    c.ticks_taken = 117;
+    c.ticks_skipped = 2;
+    c.scrape_failures = 1;
+    c.batches_dropped = 4;
+    f.db->close_window(id, start + 121s, c);
+    REQUIRE(f.probe.scalar("SELECT ticks_expected||','||ticks_taken||','||ticks_skipped||','||scrape_failures||','||"
+                           "batches_dropped" + where) == "120,117,2,1,4");
+    REQUIRE(f.probe.scalar("SELECT extract(epoch FROM window_end-window_start)::int" + where) == "121");
+}
+
+TEST_CASE("closing without coverage leaves the coverage columns untouched") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const auto start = std::chrono::system_clock::now();
+    const auto id = f.db->open_window(kTestHost, start, start + 120s);
+    f.db->close_window(id, start + 90s);
+    REQUIRE(f.probe.scalar("SELECT ticks_expected IS NULL FROM windows WHERE window_id='" + id + "'") == "t");
+}
+
+TEST_CASE("metric rows round-trip, including nulls, attributes and bucket rows") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+
+    const auto t = std::chrono::system_clock::now();
+    const auto id = f.db->open_window(kTestHost, t, t + 120s);
+
+    auto gauge = row(id, "vllm.kv_cache_usage_perc", 0.42);
+    gauge.attributes = {{"engine", "0"}};
+
+    auto bucket = row(id, "gen_ai.server.time_to_first_token", 140.0);
+    bucket.attributes = {{"le", "0.1"}, {"engine", "0"}};
+
+    auto gpu = row(id, "hw.gpu.utilization", 77.0);
+    gpu.device_id = 3;
+    gpu.link_id = 1;
+    gpu.run_id = "run-1";
+    gpu.sample_count = 432;
+
+    f.db->insert_metrics({gauge, bucket, gpu});
+
+    const std::string w = "window_id='" + id + "'";
+    REQUIRE(f.probe.scalar("SELECT count(*) FROM metrics WHERE " + w) == "3");
+    REQUIRE(f.probe.scalar("SELECT value FROM metrics WHERE " + w + " AND key='vllm.kv_cache_usage_perc'") == "0.42");
+    REQUIRE(f.probe.scalar("SELECT attributes->>'engine' FROM metrics WHERE " + w +
+                           " AND key='vllm.kv_cache_usage_perc'") == "0");
+    REQUIRE(f.probe.scalar("SELECT attributes->>'le' FROM metrics WHERE " + w +
+                           " AND key='gen_ai.server.time_to_first_token'") == "0.1");
+    REQUIRE(f.probe.scalar("SELECT device_id IS NULL AND link_id IS NULL AND run_id IS NULL AND sample_count IS NULL "
+                           "FROM metrics WHERE " + w + " AND key='vllm.kv_cache_usage_perc'") == "t");
+    REQUIRE(f.probe.scalar("SELECT device_id||','||link_id||','||run_id||','||sample_count FROM metrics WHERE " + w +
+                           " AND key='hw.gpu.utilization'") == "3,1,run-1,432");
+}
+
+TEST_CASE("a batch larger than one statement is inserted in full") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+
+    const auto t = std::chrono::system_clock::now();
+    const auto id = f.db->open_window(kTestHost, t, t + 120s);
+    std::vector<MetricRow> rows;
+    for (int i = 0; i < 2500; ++i) rows.push_back(row(id, "vllm.num_requests_running", i));
+    f.db->insert_metrics(rows);
+    REQUIRE(f.probe.scalar("SELECT count(*) FROM metrics WHERE window_id='" + id + "'") == "2500");
+}
+
+TEST_CASE("a bad row rolls the whole batch back") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+
+    const auto t = std::chrono::system_clock::now();
+    const auto id = f.db->open_window(kTestHost, t, t + 120s);
+    auto bad = row("not-a-uuid", "vllm.num_requests_running", 1);
+    REQUIRE_THROWS(f.db->insert_metrics({row(id, "vllm.num_requests_running", 1), bad}));
+    REQUIRE(f.probe.scalar("SELECT count(*) FROM metrics WHERE host_name='" + kTestHost + "'") == "0");
+
+    // The connection is still usable after the rollback.
+    f.db->insert_metrics({row(id, "vllm.num_requests_running", 2)});
+    REQUIRE(f.probe.scalar("SELECT count(*) FROM metrics WHERE host_name='" + kTestHost + "'") == "1");
+}
+
+TEST_CASE("connecting to a dead server throws") {
+    REQUIRE_THROWS(Database("postgresql://gitm:x@localhost:1/gitm?connect_timeout=2"));
+}
+
+TEST_CASE("close_stale_windows closes this host's open windows at their newest sample and touches nothing else") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const std::string other = "catch2-other-host";
+    const auto base = std::chrono::system_clock::now() - 1h;
+
+    // Opened, got samples at +10 s and +30 s, never closed. Planned end is +120 s.
+    const auto stale = f.db->open_window(kTestHost, base, base + 120s);
+    auto a = row(stale, "k", 1);
+    a.sample_ts = base + 10s;
+    auto b = row(stale, "k", 2);
+    b.sample_ts = base + 30s;
+    f.db->insert_metrics({a, b});
+
+    // Closed cleanly, with coverage.
+    const auto done = f.db->open_window(kTestHost, base + 200s, base + 320s);
+    gitm::WindowCoverage c;
+    c.ticks_expected = 120;
+    f.db->close_window(done, base + 321s, c);
+
+    // Another host's window, still open.
+    const auto foreign = f.db->open_window(other, base, base + 120s);
+
+    const auto of = [](const std::string& id) { return " FROM windows WHERE window_id='" + id + "'"; };
+    const std::string length = "SELECT extract(epoch FROM window_end-window_start)::int";
+
+    REQUIRE(f.db->close_stale_windows(kTestHost) == 1);
+    REQUIRE(f.probe.scalar(length + of(stale)) == "30");             // ends at its newest sample, not the planned end
+    REQUIRE(f.probe.scalar("SELECT ticks_expected IS NULL" + of(stale)) == "t");  // coverage stays NULL: not closed cleanly
+    REQUIRE(f.probe.scalar("SELECT ticks_expected" + of(done)) == "120");
+    REQUIRE(f.probe.scalar(length + of(done)) == "121");
+    REQUIRE(f.probe.scalar(length + of(foreign)) == "120");          // another host's window is left alone
+
+    // Running it again changes nothing.
+    REQUIRE(f.db->close_stale_windows(kTestHost) == 1);
+    REQUIRE(f.probe.scalar(length + of(stale)) == "30");
+
+    f.probe.run("DELETE FROM windows WHERE host_name='" + other + "'");
+}
+
+TEST_CASE("a stale window that never received a sample ends where it began") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const auto base = std::chrono::system_clock::now() - 1h;
+    const auto id = f.db->open_window(kTestHost, base, base + 120s);
+    REQUIRE(f.db->close_stale_windows(kTestHost) == 1);
+    REQUIRE(f.probe.scalar("SELECT extract(epoch FROM window_end-window_start)::int FROM windows WHERE window_id='" +
+                           id + "'") == "0");
+}
+
+TEST_CASE("a window stores where its telemetry came from, and NULL for what is unknown") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const auto start = std::chrono::system_clock::now();
+    const auto of = [](const std::string& id) { return " FROM windows WHERE window_id='" + id + "'"; };
+
+    const auto full = f.db->open_window(kTestHost, start, start + 120s,
+                                        gitm::WindowSource{"moonshotai/Kimi-K2.6", "vllm", "0.31.0"});
+    REQUIRE(f.probe.scalar("SELECT model_name||'|'||engine_name||'|'||engine_version" + of(full)) ==
+            "moonshotai/Kimi-K2.6|vllm|0.31.0");
+
+    const auto none = f.db->open_window(kTestHost, start + 1s, start + 121s);
+    REQUIRE(f.probe.scalar("SELECT model_name IS NULL AND engine_name IS NULL AND engine_version IS NULL" + of(none)) == "t");
+
+    const auto no_version = f.db->open_window(kTestHost, start + 2s, start + 122s, gitm::WindowSource{"m", "vllm", ""});
+    REQUIRE(f.probe.scalar("SELECT engine_version IS NULL AND model_name = 'm'" + of(no_version)) == "t");
+}
+
+
+TEST_CASE("close_stale_windows spares the windows it is told this process still has open") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const auto base = std::chrono::system_clock::now() - 1h;
+    const auto mine = f.db->open_window(kTestHost, base, base + 120s);
+    const auto gone = f.db->open_window(kTestHost, base + 200s, base + 320s);
+    const auto length = [&](const std::string& id) {
+        return f.probe.scalar("SELECT extract(epoch FROM window_end-window_start)::int FROM windows WHERE window_id='" +
+                              id + "'");
+    };
+
+    REQUIRE(f.db->close_stale_windows(kTestHost, {mine}) == 1);
+    REQUIRE(length(mine) == "120");  // untouched, still open at its planned end
+    REQUIRE(length(gone) == "0");    // no samples, so it ends where it began
+
+    // Closing a stale window keeps its coverage NULL, so both match again without the exclusion.
+    REQUIRE(f.db->close_stale_windows(kTestHost) == 2);
+    REQUIRE(length(mine) == "0");
+}
+
+TEST_CASE("opening a window that already exists returns its id and adds no row") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const auto t = std::chrono::system_clock::now();
+    const auto first = f.db->open_window(kTestHost, t, t + 120s);
+    REQUIRE(f.db->open_window(kTestHost, t, t + 120s) == first);  // the retry of an insert whose reply was lost
+    REQUIRE(f.probe.scalar("SELECT count(*) FROM windows WHERE host_name='" + kTestHost + "'") == "1");
+}
+
+TEST_CASE("a window's identity is its host and start: another start or another host is another window") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const auto t = std::chrono::system_clock::now();
+    const auto id = f.db->open_window(kTestHost, t, t + 120s);
+    REQUIRE(f.db->open_window(kTestHost, t + 120s, t + 240s) != id);
+    REQUIRE(f.db->open_window(kTestHost + "-b", t, t + 120s) != id);
+    f.probe.run("DELETE FROM windows WHERE host_name='" + kTestHost + "-b'");
+}
+
+TEST_CASE("count_rows counts a window's rows at one sample time") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const auto t = std::chrono::system_clock::now();
+    const auto id = f.db->open_window(kTestHost, t, t + 120s);
+    REQUIRE(f.db->count_rows(id, t) == 0);
+    std::vector<gitm::MetricRow> rows;
+    for (int i = 0; i < 3; ++i) {
+        gitm::MetricRow r;
+        r.window_id = id;
+        r.host_name = kTestHost;
+        r.sample_ts = t;
+        r.key = "k" + std::to_string(i);
+        r.value = i;
+        rows.push_back(r);
+    }
+    gitm::MetricRow later = rows[0];
+    later.sample_ts = t + 1s;
+    rows.push_back(later);
+    f.db->insert_metrics(rows);
+    REQUIRE(f.db->count_rows(id, t) == 3);
+    REQUIRE(f.db->count_rows(id, t + 1s) == 1);
+}
+
+TEST_CASE("a statement the server does not answer in time fails, and the connection is reported lost") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    gitm::Database db(dbtest::conninfo(), 300);  // a short deadline for the test
+    // Another session holds the windows table, so the open_window below waits on the lock.
+    f.probe.run("BEGIN");
+    f.probe.run("LOCK TABLE windows IN ACCESS EXCLUSIVE MODE");
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto t = std::chrono::system_clock::now();
+    bool timed_out = false;
+    try {
+        db.open_window(kTestHost, t, t + 120s);
+    } catch (const std::runtime_error& e) {
+        timed_out = std::string(e.what()).find("timed out") != std::string::npos;
+    }
+    const auto took = std::chrono::steady_clock::now() - t0;
+    f.probe.run("ROLLBACK");
+    REQUIRE(timed_out);
+    REQUIRE(took < 2s);
+    REQUIRE_FALSE(db.connected());  // the statement may still be running: the connection is not reused
+}

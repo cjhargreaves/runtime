@@ -1,0 +1,53 @@
+{
+  "engine": "vllm",
+  "prefixes": ["vllm:", "vllm_"],
+  "entries": [
+    {"core_key": "vllm.num_requests_running", "shape": "gauge", "cadence": "1hz",
+     "spellings": ["num_requests_running"]},
+    {"core_key": "vllm.num_requests_waiting", "shape": "gauge", "cadence": "1hz",
+     "spellings": ["num_requests_waiting"]},
+    {"core_key": "vllm.num_requests_waiting_by_reason", "shape": "gauge", "cadence": "1hz",
+     "spellings": ["num_requests_waiting_by_reason"]},
+    {"core_key": "vllm.kv_cache_usage_perc", "shape": "gauge", "cadence": "1hz",
+     "spellings": ["kv_cache_usage_perc", "gpu_cache_usage_perc"]},
+
+    {"core_key": "gen_ai.client.token.usage", "shape": "counter", "cadence": "per_window_delta",
+     "spellings": [
+       {"name": "prompt_tokens_total", "attributes": {"token_type": "prompt"}},
+       {"name": "generation_tokens_total", "attributes": {"token_type": "generation"}}
+     ]},
+    {"core_key": "vllm.prompt_tokens_by_source", "shape": "counter", "cadence": "per_window_delta",
+     "spellings": ["prompt_tokens_by_source_total"]},
+    {"core_key": "vllm.prefix_cache_queries", "shape": "counter", "cadence": "per_window_delta",
+     "spellings": ["prefix_cache_queries_total", "prefix_cache_queries"]},
+    {"core_key": "vllm.prefix_cache_hits", "shape": "counter", "cadence": "per_window_delta",
+     "spellings": ["prefix_cache_hits_total", "prefix_cache_hits"]},
+    {"core_key": "vllm.num_preemptions", "shape": "counter", "cadence": "per_window_delta",
+     "spellings": ["num_preemptions_total"]},
+    {"core_key": "gen_ai.server.request.count", "shape": "counter", "cadence": "per_window_delta",
+     "spellings": ["request_success_total"]},
+
+    {"core_key": "gen_ai.server.time_to_first_token", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["time_to_first_token_seconds"]},
+    {"core_key": "vllm.inter_token_latency", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["inter_token_latency_seconds"]},
+    {"core_key": "vllm.request_queue_time", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["request_queue_time_seconds"]},
+    {"core_key": "vllm.request_prompt_tokens", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["request_prompt_tokens"]},
+    {"core_key": "vllm.request_generation_tokens", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["request_generation_tokens"]},
+
+    {"core_key": "vllm.request_prefill_time", "shape": "histogram_sum_count", "cadence": "per_window",
+     "spellings": ["request_prefill_time_seconds"]},
+    {"core_key": "gen_ai.server.time_per_output_token", "shape": "histogram_sum_count", "cadence": "per_window",
+     "spellings": ["request_time_per_output_token_seconds", "time_per_output_token_seconds"]},
+    {"core_key": "vllm.e2e_request_latency", "shape": "histogram_sum_count", "cadence": "per_window",
+     "spellings": ["e2e_request_latency_seconds"]},
+    {"core_key": "vllm.request_prefill_kv_computed_tokens", "shape": "histogram_sum_count", "cadence": "per_window",
+     "spellings": ["request_prefill_kv_computed_tokens"]},
+
+    {"core_key": "vllm.cache_config_info", "shape": "info", "cadence": "once_per_engine_start",
+     "spellings": ["cache_config_info"]}
+  ]
+}

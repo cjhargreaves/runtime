@@ -65,3 +65,7 @@ takehome
 
 evidence
 
+
+# collector (C++) build output
+collector/build/
+collector/.cache/ 

@@ -1,0 +1,28 @@
+{
+  "note": "DCGM field IDs for collector v1, checked against dcgm_fields.h from DCGM v4.7.0 (2026-10-27), and following Andrew's final tier-2 counter set (2026-10-28): GR engine active (1001) is in, SM occupancy (1003) is dropped (on Hopper it tracks kernel choice, not a resource limit), PCIe (1009/1010) is not collected. NVLink 1011/1012 are read on the GPU entity, where DCGM reports the total over all of the GPU's links, in bytes per second (confirmed on the H200 node 2026-10-28), at 1 Hz. Per-link reads (DCGM_FE_LINK entities, 'entity': 'link') are supported by the collector and were verified on the node, but this table does not ask for them. 'every' stores a gauge on every Nth tick.",
+  "fields": [
+    {"id": 100,  "core_key": "nvidia.sm_clock", "shape": "gauge", "meaning": "SM clock, MHz (DCGM_FI_DEV_SM_CLOCK)"},
+    {"id": 112,  "core_key": "nvidia.throttle_reasons", "shape": "gauge", "meaning": "throttle reason bitmask, un-normalized (DCGM_FI_DEV_CLOCKS_EVENT_REASONS)"},
+    {"id": 203,  "core_key": "hw.gpu.utilization", "shape": "gauge", "meaning": "a kernel was running, percent; not a saturation measure (DCGM_FI_DEV_GPU_UTIL)"},
+    {"id": 155,  "core_key": "hw.gpu.power", "shape": "gauge", "meaning": "instantaneous draw, watts (DCGM_FI_DEV_POWER_USAGE)"},
+    {"id": 150,  "core_key": "hw.gpu.temperature", "shape": "gauge", "meaning": "die temperature, C (DCGM_FI_DEV_GPU_TEMP)"},
+    {"id": 140,  "core_key": "nvidia.hbm_temperature", "shape": "gauge", "meaning": "HBM temperature, C (DCGM_FI_DEV_MEMORY_TEMP)"},
+
+    {"id": 311,  "core_key": "nvidia.ecc_volatile_dbe", "shape": "counter", "meaning": "volatile double-bit ECC errors (DCGM_FI_DEV_ECC_DBE_VOL_TOTAL)"},
+    {"id": 310,  "core_key": "nvidia.ecc_volatile_sbe", "shape": "counter", "meaning": "volatile single-bit ECC errors (DCGM_FI_DEV_ECC_SBE_VOL_TOTAL)"},
+
+    {"id": 1420, "core_key": "nvidia.throttle_time", "shape": "counter", "attributes": {"reason": "sw_power_cap"}, "meaning": "ns throttled to stay under the power limit (DCGM_FI_DEV_CLOCKS_EVENT_REASON_SW_POWER_CAP_NS)"},
+    {"id": 1421, "core_key": "nvidia.throttle_time", "shape": "counter", "attributes": {"reason": "sync_boost"}, "meaning": "ns throttled for sync boost (..._SYNC_BOOST_NS)"},
+    {"id": 1422, "core_key": "nvidia.throttle_time", "shape": "counter", "attributes": {"reason": "sw_thermal_slowdown"}, "meaning": "ns of software thermal slowdown (..._SW_THERM_SLOWDOWN_NS)"},
+    {"id": 1423, "core_key": "nvidia.throttle_time", "shape": "counter", "attributes": {"reason": "hw_thermal_slowdown"}, "meaning": "ns of hardware thermal slowdown (..._HW_THERM_SLOWDOWN_NS)"},
+    {"id": 1424, "core_key": "nvidia.throttle_time", "shape": "counter", "attributes": {"reason": "hw_power_brake_slowdown"}, "meaning": "ns of hardware power-brake slowdown (..._HW_POWER_BRAKE_SLOWDOWN_NS)"},
+
+    {"id": 1001, "core_key": "nvidia.gr_engine_active", "shape": "gauge", "meaning": "fraction of time the graphics engine was active: a graphics or compute context bound and the graphics or compute pipe busy (DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO, formerly _ACTIVE)"},
+    {"id": 1002, "core_key": "nvidia.sm_active", "shape": "gauge", "meaning": "fraction of time at least one SM had a warp resident (DCGM_FI_PROF_SM_ACTIVE)"},
+    {"id": 1004, "core_key": "nvidia.tensor_pipe_active", "shape": "gauge", "meaning": "fraction of time the tensor pipe was active (DCGM_FI_PROF_PIPE_TENSOR_ACTIVE)"},
+    {"id": 1005, "core_key": "nvidia.dram_active", "shape": "gauge", "meaning": "fraction of time the DRAM interface was active (DCGM_FI_PROF_DRAM_ACTIVE)"},
+
+    {"id": 1011, "core_key": "nvidia.nvlink.tx_bytes_per_s", "shape": "gauge", "meaning": "NVLink tx data summed over all of the GPU's links, header and payload, bytes per second (DCGM_FI_PROF_NVLINK_TX_BYTES on the GPU entity)"},
+    {"id": 1012, "core_key": "nvidia.nvlink.rx_bytes_per_s", "shape": "gauge", "meaning": "NVLink rx data summed over all of the GPU's links, header and payload, bytes per second (DCGM_FI_PROF_NVLINK_RX_BYTES on the GPU entity)"}
+  ]
+}

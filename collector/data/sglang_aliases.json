@@ -1,0 +1,35 @@
+{
+  "engine": "sglang",
+  "prefixes": ["sglang:", "sglang_"],
+  "entries": [
+    {"core_key": "sglang.num_running_reqs", "shape": "gauge", "cadence": "1hz",
+     "spellings": ["num_running_reqs"]},
+    {"core_key": "sglang.num_queue_reqs", "shape": "gauge", "cadence": "1hz",
+     "spellings": ["num_queue_reqs"]},
+    {"core_key": "sglang.radix_cache_hit_rate", "shape": "gauge", "cadence": "1hz",
+     "spellings": ["cache_hit_rate"]},
+
+    {"core_key": "sglang.request_count", "shape": "counter", "cadence": "per_window_delta",
+     "spellings": ["num_requests_total"]},
+    {"core_key": "sglang.token_usage", "shape": "counter", "cadence": "per_window_delta",
+     "spellings": [
+       {"name": "prompt_tokens_total", "attributes": {"token_type": "prompt"}},
+       {"name": "generation_tokens_total", "attributes": {"token_type": "generation"}}
+     ]},
+    {"core_key": "sglang.cached_tokens", "shape": "counter", "cadence": "per_window_delta",
+     "spellings": ["cached_tokens_total"]},
+
+    {"core_key": "sglang.time_to_first_token", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["time_to_first_token_seconds"]},
+    {"core_key": "sglang.inter_token_latency", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["inter_token_latency_seconds"]},
+    {"core_key": "sglang.e2e_request_latency", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["e2e_request_latency_seconds"]},
+    {"core_key": "sglang.queue_time", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["queue_time_seconds"]},
+    {"core_key": "sglang.request_prompt_tokens", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["prompt_tokens_histogram"]},
+    {"core_key": "sglang.request_generation_tokens", "shape": "histogram", "cadence": "per_window",
+     "spellings": ["generation_tokens_histogram"]}
+  ]
+}
