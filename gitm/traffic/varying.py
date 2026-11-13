@@ -36,7 +36,7 @@ import numpy as np
 from gitm.traffic.schema import CanonicalRequest, Trace, TraceMeta
 
 __all__ = ["Phase", "DEFAULT_PHASES", "varying_trace", "phase_windows", "slice_trace",
-           "replayable"]
+           "replayable", "sample_lengths", "MAX_INPUT", "MAX_OUTPUT"]
 
 
 @dataclass(frozen=True)
@@ -75,11 +75,15 @@ DEFAULT_PHASES: tuple[Phase, ...] = (
 )
 
 _MIN_TOKENS = 1
-_MAX_INPUT = 32_768
-_MAX_OUTPUT = 8_192
+#: Caps on a sampled prompt and reply length, in tokens. Shared with ``arrival_pair``.
+MAX_INPUT = 32_768
+MAX_OUTPUT = 8_192
 
 
-def _lengths(rng: np.random.Generator, n: int, median: float, sigma: float, cap: int) -> list[int]:
+def sample_lengths(
+    rng: np.random.Generator, n: int, median: float, sigma: float, cap: int,
+) -> list[int]:
+    """``n`` lognormal lengths around ``median``, rounded and clipped to ``[1, cap]`` tokens."""
     raw = rng.lognormal(math.log(median), sigma, n)
     return [int(min(max(round(x), _MIN_TOKENS), cap)) for x in raw]
 
@@ -122,8 +126,8 @@ def _build(seed: int, phases: tuple[Phase, ...]) -> tuple[Trace, list[tuple[str,
     counts = []
     for p in phases:
         arr = _arrivals(rng, p)
-        ins = _lengths(rng, len(arr), p.input_median, p.input_sigma, _MAX_INPUT)
-        outs = _lengths(rng, len(arr), p.output_median, p.output_sigma, _MAX_OUTPUT)
+        ins = sample_lengths(rng, len(arr), p.input_median, p.input_sigma, MAX_INPUT)
+        outs = sample_lengths(rng, len(arr), p.output_median, p.output_sigma, MAX_OUTPUT)
         reqs.extend(CanonicalRequest(arrival_s=t0 + a, input_tokens=i, output_tokens=o)
                     for a, i, o in zip(arr, ins, outs, strict=True))
         counts.append(len(arr))
