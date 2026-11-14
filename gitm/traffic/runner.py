@@ -44,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -209,6 +210,8 @@ def run_replay(
     timeout_s: float = 3600.0,
     resolve_model: bool = True,
     dry_run: bool = False,
+    save_detailed: bool = False,
+    launcher: Callable[[list[str], float], tuple[int, str, str]] | None = None,
 ) -> RunResult:
     """Fire ``plan`` at ``base_url`` with ``vllm bench serve``.
 
@@ -257,6 +260,7 @@ def run_replay(
         tokenizer=tokenizer,
         max_concurrency=max_concurrency,
         result_filename=str(result_path) if result_path else None,
+        save_detailed=save_detailed,
         seed=seed,
     )
 
@@ -276,8 +280,13 @@ def run_replay(
 
     started = time.monotonic()
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
-        rc, out, err = proc.returncode, proc.stdout, proc.stderr
+        if launcher is not None:
+            # ``(argv, timeout_s) -> (returncode, stdout, stderr)``: lets a caller watch the
+            # child while it runs (see gitm.traffic.live_replay) instead of only after.
+            rc, out, err = launcher(argv, timeout_s)
+        else:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
+            rc, out, err = proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired as exc:
         # A timeout is a result, not an exception to propagate: the partial output
         # is the only evidence of how far it got.

@@ -89,6 +89,7 @@ class ReplayPlan(BaseModel):
         tokenizer: str | None = None,
         max_concurrency: int | None = None,
         result_filename: str | None = None,
+        save_detailed: bool = False,
         seed: int = 0,
     ) -> list[str]:
         """The exact ``vllm bench serve`` invocation for this plan.
@@ -138,6 +139,10 @@ class ReplayPlan(BaseModel):
             argv += ["--max-concurrency", str(max_concurrency)]
         if result_filename is not None:
             argv += ["--save-result", "--result-filename", result_filename]
+            if save_detailed:
+                # Per-request start times, TTFTs and inter-token gaps; the summary alone
+                # cannot be sliced into windows chosen after the run.
+                argv.append("--save-detailed")
         return argv
 
 
