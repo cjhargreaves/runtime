@@ -235,6 +235,13 @@ def _parser() -> argparse.ArgumentParser:
         epilog="Streams the trace, so a multi-GB capture is fine.",
     ))
 
+    from gitm.planner.calibrate_peaks import add_arguments as add_calibrate_peaks_arguments
+
+    add_calibrate_peaks_arguments(sub.add_parser(
+        "calibrate-peaks",
+        help="Measure GEMM / HBM / NVLink peaks vs the datasheet catalogue row.",
+    ))
+
     qrun = sub.add_parser(
         "qualify-run",
         help="Capture-integrity verdict for a run (qualified / invalid_run / not_established).",
@@ -941,6 +948,18 @@ def main(argv: list[str] | None = None) -> int:
             if val is not None:
                 plan_argv += [flag, str(val)]
         return plan_main(plan_argv)
+
+    if args.cmd == "calibrate-peaks":
+        from gitm.planner.calibrate_peaks import main as calibrate_peaks_main
+
+        cal_argv: list[str] = ["--out", str(args.out), "--max-minutes", str(args.max_minutes)]
+        if args.sku is not None:
+            cal_argv += ["--sku", args.sku]
+        if args.catalogue is not None:
+            cal_argv += ["--catalogue", str(args.catalogue)]
+        if args.dtypes is not None:
+            cal_argv += ["--dtypes", args.dtypes]
+        return calibrate_peaks_main(cal_argv)
 
     if args.cmd == "install":
         from gitm.install import main as install_main

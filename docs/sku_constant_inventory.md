@@ -4,6 +4,7 @@ Where every H200-specific number lives today in the ceiling model, the
 collector, and the lever library. Spec table (all six SKUs filled from
 datasheets): [`gitm/planner/catalogue.yaml`](../gitm/planner/catalogue.yaml).
 Hopper/Blackwell counter map: [`collector_counter_map.md`](collector_counter_map.md).
+Live peak measurement (`gitm calibrate-peaks`): [`peak_calibration.md`](peak_calibration.md).
 
 Ceiling rates are **per second**; traces use **nanoseconds**. Do not mix them
 in the catalogue.
