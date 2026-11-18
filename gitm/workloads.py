@@ -537,7 +537,7 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     # scheduler's ``make_stats()``, which returns ``None`` outright when stats
     # are off, and the per-request ``RequestStateStats`` that carry arrival and
     # first-token timestamps. Without them the decode batch falls back to 1 and
-    # every residual is measured against a ceiling ~30x under the floor, and
+    # every residual is measured against a predicted floor ~30x too low, and
     # TTFT/TPOT come back empty. Set before GITM_VLLM_EXTRA_JSON is merged, so a
     # run that wants the overhead gone can still say so.
     _base_kwargs["disable_log_stats"] = False

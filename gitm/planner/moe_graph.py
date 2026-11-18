@@ -30,7 +30,7 @@ attributes deviation to whichever layer happened to be modelled.
 **Precision is per-tensor-class.** Experts run fp4, linears fp8, the KV cache fp8.
 The load-bearing half of this is *bytes*, not FLOPs: pricing fp4 expert weights at
 bf16 inflates the dominant term 3.3x. The peak-FLOPS half barely moves a decode
-step — every node is memory-bound, so the compute ceiling never binds — but it
+step — every node is memory-bound, so the compute peak never binds — but it
 governs prefill, where it does.
 
 Sharding is modelled per rank (:class:`ShardingConfig`): tensor parallelism splits

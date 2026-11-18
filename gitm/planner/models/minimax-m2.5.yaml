@@ -8,7 +8,7 @@
 # all-`full_attention` schedule with zero shared experts is a degenerate but
 # exact case of it — no linear-attention layer, no window, no shared expert.
 # What the family cannot express is listed under provenance.unmodelled; the
-# largest item is that per-op dtype overrides change an op's compute ceiling but
+# largest item is that per-op dtype overrides change an op's compute peak but
 # NOT its bytes (see the weight-bytes claim).
 
 name: MiniMaxAI/MiniMax-M2.5

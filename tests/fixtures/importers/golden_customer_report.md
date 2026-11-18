@@ -1,6 +1,6 @@
 # GPU headroom assessment
 
-Diagnostic read from customer profiler exports. This is **not** a floor commitment.
+Diagnostic read from customer profiler exports. This is **not** a commitment to the optimization floor.
 
 
 ---

@@ -51,7 +51,7 @@ def sec_predicted(run, pred):
         "",
         "Predicted floors (per config × concurrency):",
         "",
-        "| config | c | ITL floor (ms) | TTFT floor (ms) | floor tok/s |",
+        "| config | c | ITL floor (ms) | TTFT floor (ms) | ceiling tok/s |",
         "|---|---|---|---|---|",
     ]
     for r in pred["records"]:
@@ -97,7 +97,7 @@ def sec_sweep(run, pred):
     predmap = {(r["config"], r["concurrency"]): r for r in (pred or {}).get("records", [])}
     if not d.is_dir():
         return lines + ["_e2/ not pulled_", ""]
-    lines += ["| config | c | meas tok/s | floor tok/s | residual | "
+    lines += ["| config | c | meas tok/s | ceiling tok/s | residual | "
               "meas ITL p50 | meas TTFT p50 | note |",
               "|---|---|---|---|---|---|---|---|"]
     rows = []
@@ -122,8 +122,8 @@ def sec_sweep(run, pred):
         lines.append(f"| {cfg} | {c} | {fmt(t)} | {fmt(fl,0)} | {resid} | "
                      f"{fmt(itl,1)} | {fmt(ttft,1)} | {note} |")
     lines += ["",
-              "Residual = floor ÷ measured (vendor-peak gap). Well-behaved "
-              "points sit 7–15× off the memory-bound floor, localizing the gap "
+              "Residual = ceiling ÷ measured (vendor-peak gap). Well-behaved "
+              "points sit 7–15× off the memory-bound ceiling, localizing the gap "
               "to the MoE expert kernel. ⚠ points are KV-saturation collapses, "
               "not valid throughput. chat c≥128 is warmup-contaminated (quote "
               "chat to c=64).", ""]
@@ -185,9 +185,9 @@ def sec_interventions(run):
         rows.append((sub.name, t, i, tt))
 
     lines += [
-        "Warm reps (JIT-warmup rep dropped). Floor/residual against the rag "
-        "c=64 baseline-config floor for comparability.", "",
-        "| intervention | tok/s | floor | residual | ITL p50 | ITL floor | "
+        "Warm reps (JIT-warmup rep dropped). Ceiling/residual against the rag "
+        "c=64 baseline-config ceiling for comparability.", "",
+        "| intervention | tok/s | ceiling | residual | ITL p50 | ITL floor | "
         "TTFT p50 | TTFT floor | vs baseline |",
         "|---|---|---|---|---|---|---|---|---|",
         f"| **baseline (clean)** | {B_TOK:.1f} | {FL_TOK} | "

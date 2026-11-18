@@ -7,7 +7,7 @@
 #
 # Family note — READ BEFORE TRUSTING A DECODE NUMBER. The hybrid family prices
 # every weight's BYTES at one `weight_dtype`; `op_dtype_overrides` changes only
-# an op's compute dtype (its roofline ceiling), never its bytes, and there is no
+# an op's compute dtype (its compute peak), never its bytes, and there is no
 # expert_dtype field. This checkpoint is 93% MXFP4 experts by bytes and 7% bf16,
 # so one dtype must be wrong somewhere:
 #   * weight_dtype mxfp4 (chosen): experts exact (60.91 GB), the bf16 attention,
@@ -15,7 +15,7 @@
 #     Weight footprint -4.9%; decode attention-projection and lm_head node bytes
 #     3.76x low.
 #   * weight_dtype bf16: non-experts exact, experts 3.76x high. Footprint +258%.
-# The overrides below at least put those ops on the right compute ceiling. The
+# The overrides below at least put those ops on the right compute peak. The
 # code change that removes the compromise is a per-op stored dtype (or an
 # expert_dtype) consumed by model_weight_bytes, _emit_moe, _emit_full_attention
 # and emit_lm_head — see tests/test_catalogue_gqa_moe_new.py.
@@ -89,7 +89,7 @@ spec:
   op_dtype_overrides:
     # quantization_config.modules_to_not_convert: model.layers.*.self_attn,
     # model.layers.*.mlp.router, model.embed_tokens, lm_head — all BF16 in the
-    # headers. Compute ceiling only; bytes stay at mxfp4 (3.76x low).
+    # headers. Compute peak only; bytes stay at mxfp4 (3.76x low).
     - [qkv_proj, bf16]
     - [attn_out_proj, bf16]
     - [moe_router, bf16]
@@ -145,7 +145,7 @@ provenance:
       detail: >
         Native fp4 on Blackwell; on Hopper vLLM dequantises (W4A16-style), so
         bytes are mxfp4 but compute is bf16. The roofline's execution-dtype
-        fallback decides the ceiling; not verified against a trace.
+        fallback decides the compute peak; not verified against a trace.
     - question: TP-only or expert parallel
       detail: Changes every collective row; resolve from the launch args.
 

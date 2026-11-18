@@ -177,24 +177,24 @@ def classify_bottleneck(trace: Trace, residuals: Residuals | None = None) -> str
 
 
 # "Repoint at the largest residual": aim the search at the single op whose
-# kernels run furthest over the predicted ceiling (r_kt from monitor.residuals),
+# kernels run furthest over their roofline bound (r_kt from monitor.residuals),
 # not the whole trace.
 @dataclass
 class ResidualTarget:
-    """The op with the largest kernel-time gap vs its predicted ceiling."""
+    """The op with the largest kernel-time gap vs its roofline bound."""
 
     op: str
-    residual: float  # mean r_kt over the op's kernels (fraction over the ceiling)
+    residual: float  # mean r_kt over the op's kernels (fraction over the roofline bound)
     n_kernels: int
 
 
 def largest_residual(res: Residuals) -> ResidualTarget | None:
-    """The op whose kernels run furthest over the predicted ceiling.
+    """The op whose kernels run furthest over their roofline bound.
 
     Aggregates the per-kernel gap residual by op (mean ``r_kt``) and returns the
     op with the largest *positive* mean — the biggest bottleneck, not the
     jitteriest op. Returns ``None`` when there is no residual data or nothing runs
-    over its ceiling (all means ≤ 0).
+    over its roofline bound (all means ≤ 0).
     """
     if not res.per_kernel:
         return None

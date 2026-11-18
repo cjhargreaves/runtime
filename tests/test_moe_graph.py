@@ -1800,7 +1800,7 @@ def test_three_precisions_inside_one_attention_block(mimo):
 def test_an_fp32_router_prices_against_an_fp32_peak(mimo):
     """Unlike a missing fp8 peak, a missing fp32 one is **not flagged** —
     ``resolve_peak`` returns the field directly, so ``peak_is_fallback`` stays
-    False and the wrong ceiling looks measured. Without an H200 fp32 entry the
+    False and the wrong roofline bound looks measured. Without an H200 fp32 entry the
     router priced against A100's 19.5 TF/s: 3.4x slow, enough to move it from
     5th to 3rd in the ranked node table."""
     hw = hardware_spec_for(peak_for_sku("H200"))

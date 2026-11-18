@@ -9,6 +9,20 @@ For each op we compute:
 with a vendor-specific efficiency band ``(eff_lo, eff_hi)``: a kernel within
 that band is "as expected". Residuals outside the band drive attribution.
 
+Four words, kept apart here and in the rest of the repo. The same limit is a top
+when stated as a rate and a bottom when stated as a time, so each word carries
+its unit:
+
+* **peak** (a rate): the hardware's top rate for one dtype
+  (``peak_flops_*_per_s``, ``peak_mem_bw_bytes_per_s``).
+* **roofline bound** (a time): the least time one op can take, ``t_pred``: the
+  op running at those peaks. The ``bound`` field is not this number; it names
+  which term set it ("compute", "memory" or "launch").
+* **floor** (a time): a least time. An op's floor is its roofline bound; a
+  step's floor is built from its ops' roofline bounds.
+* **ceiling** (a rate): the most a whole step, model or workload can do on the
+  hardware, for example tokens per second. Never a single op.
+
 The peak must match the op's dtype. A checkpoint that runs fp8 linears and
 fp4 experts priced against a bf16 peak understates its own ceiling by 2-4x, and
 an understated ceiling reads as recoverable headroom that isn't there — the one
@@ -829,9 +843,9 @@ class RooflinePrediction:
     def peak_is_fallback(self) -> bool:
         """True when the op's dtype had no peak in the catalogue.
 
-        A fallback prediction is still usable, but its ceiling is wrong in a
-        known direction (too low for a dtype faster than the fallback), so the
-        report must not present it as a clean roofline.
+        A fallback prediction is still usable, but its roofline bound is wrong
+        in a known direction (too long for a dtype faster than the fallback), so
+        the report must not present it as a clean roofline.
         """
         return _canon_dtype(self.compute_dtype or self.dtype) != self.peak_dtype
 
@@ -1273,7 +1287,7 @@ def _canon_dtype(dtype: str) -> str:
     d = dtype.lower()
     # int4 (W4A16 pack-quantised) canonicalises to fp16: the weights are
     # dequantised into bf16 MACs, so the fp16/bf16 tensor-core rate is the
-    # op's *correct* ceiling, not a fallback — mapping it here keeps
+    # op's *correct* peak, not a fallback — mapping it here keeps
     # ``peak_is_fallback`` from flagging a prediction that is right.
     if d in ("bf16", "float16", "fp16", "half", "int4", "int4_g32", "w4a16"):
         return "fp16"
@@ -1310,7 +1324,7 @@ def resolve_peak(hw: HardwareSpec, dtype: str) -> tuple[float, str]:
     first resolved to what the pinned engine executes (:func:`resolve_execution`):
     NVFP4 or MXFP4 on Hopper runs Marlin/Triton W4A16, so its rate is bf16 —
     not fp4, which Hopper lacks, and not fp8, which the old ladder picked and
-    which overstated the expert GEMM's compute ceiling 2x.
+    which overstated the expert GEMM's compute peak 2x.
     """
     return _ladder_peak(hw, _execution_dtype(hw, dtype))
 

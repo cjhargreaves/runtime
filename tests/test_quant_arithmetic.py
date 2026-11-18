@@ -419,7 +419,7 @@ def test_h200_ridges():
 
 def test_nvfp4_ridge_follows_execution_not_storage():
     """Marlin NVFP4 on H200 answers to the bf16 ridge (206). The old ladder priced
-    it at fp8 (412), doubling its compute ceiling and flagging it as a fallback."""
+    it at fp8 (412), doubling its compute peak and flagging it as a fallback."""
     assert ridge(H200, "nvfp4") == ridge(H200, "bf16")
     assert ridge(B200, "nvfp4") == pytest.approx(9000e12 / 7.7e12)
     pred = roofline("moe_routed", 1e12, 1e9, H200, "nvfp4")

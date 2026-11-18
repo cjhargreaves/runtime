@@ -90,8 +90,8 @@ _QUANT_PEAKS: dict[str, dict[str, float]] = {
     # to float before scoring. Without an entry the router prices against the
     # A100 dataclass default of 19.5 TF/s, and unlike a missing fp8 peak this one
     # is NOT flagged — ``resolve_peak`` returns the fp32 field directly, so
-    # ``peak_is_fallback`` stays False and the wrong ceiling looks measured. On
-    # H200 the difference is 3.4x on that node.
+    # ``peak_is_fallback`` stays False and the wrong roofline bound looks
+    # measured. On H200 the difference is 3.4x on that node.
     "H100": {"fp8": 1979e12, "fp32": 67e12},
     "H200": {"fp8": 1979e12, "fp32": 67e12},
     # CDNA4 dense rates; fp4 is the FP6/FP4 shared path. fp32 is the vector

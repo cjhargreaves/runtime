@@ -233,8 +233,8 @@ def test_autoresearch_end_to_end_classifies_and_runs() -> None:
 
 
 def test_largest_residual_picks_biggest_gap_not_jitter() -> None:
-    """The target is the op furthest over its ceiling (largest mean r_kt), not the
-    jitteriest op (high variance, ~0 mean) or the smaller-gap op."""
+    """The target is the op furthest over its roofline bound (largest mean r_kt),
+    not the jitteriest op (high variance, ~0 mean) or the smaller-gap op."""
     res = _residuals([
         ("A", 0.80), ("A", 0.60),   # mean +0.70 — the biggest gap
         ("B", 0.10), ("B", 0.20),   # mean +0.15 — smaller gap
@@ -246,8 +246,8 @@ def test_largest_residual_picks_biggest_gap_not_jitter() -> None:
     assert target.n_kernels == 2
 
 
-def test_largest_residual_none_when_nothing_over_ceiling() -> None:
-    # Everything runs at or under the predicted ceiling ⇒ no bottleneck to chase.
+def test_largest_residual_none_when_nothing_over_roofline_bound() -> None:
+    # Everything runs at or under its roofline bound ⇒ no bottleneck to chase.
     assert largest_residual(_residuals([("A", -0.2), ("B", -0.1)])) is None
     assert largest_residual(Residuals()) is None
 

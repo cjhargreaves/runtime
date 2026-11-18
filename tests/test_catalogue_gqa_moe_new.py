@@ -281,7 +281,7 @@ def test_op_dtype_overrides_set_compute_dtype_but_not_bytes():
     """Why gpt-oss-120b needs a forced weight_dtype choice.
 
     Pins current behaviour, which the MiniMax and gpt-oss entries document as
-    unmodelled: overriding an op's dtype changes the roofline ceiling it is
+    unmodelled: overriding an op's dtype changes the compute peak it is
     priced against but not the bytes it moves. The code change that would
     make this test fail (deliberately) is a per-op *stored* dtype, or an
     ``expert_dtype``, read by ``model_weight_bytes``, ``_emit_moe``,

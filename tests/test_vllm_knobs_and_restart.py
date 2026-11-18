@@ -760,7 +760,7 @@ def test_ar_target_residual_uses_the_search_target_not_a_hardcoded_zero():
     from gitm.agents.autoresearch import AutoresearchRun, ResidualTarget
     from gitm.scheduler.loop import _ar_target_residual
 
-    # No target found (nothing exceeded its predicted ceiling): the run-level
+    # No target found (nothing exceeded its roofline bound): the run-level
     # residual when there is one, else None. A 0.0 here read as "on target".
     empty = AutoresearchRun(bottleneck_class="idle_stall", results=[], target=None)
     assert _ar_target_residual(empty) is None

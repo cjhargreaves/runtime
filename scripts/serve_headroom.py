@@ -100,7 +100,7 @@ def fp8_caveat(sku_known: bool, sku: str) -> list[str]:
 
     The SKU catalogue carries one peak per GPU and it is the bf16 dense number. A
     model served in FP8 has roughly twice that arithmetic peak on H100, so any
-    "compute-bound" share here is measured against a ceiling the run can exceed.
+    "compute-bound" share here is measured against a peak the run can exceed.
     It does not affect idle/stall attribution, which is timing-only.
     """
     out = []

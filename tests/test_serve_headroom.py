@@ -125,7 +125,7 @@ def test_compare_is_quiet_when_both_runs_agree(tmp_path):
 
 def test_fp8_roofline_caveat_is_always_stated():
     """The catalogue peak is bf16 dense; this model is FP8. A reader must not take
-    the compute-bound share as measured against the right ceiling."""
+    the compute-bound share as measured against the right peak."""
     caveats = sh.fp8_caveat(True, SKU)
     assert any("FP8" in c and "bf16" in c for c in caveats)
     assert any("not in the peak catalogue" in c for c in sh.fp8_caveat(False, "made-up-gpu"))

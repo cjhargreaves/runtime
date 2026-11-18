@@ -72,7 +72,7 @@ flowchart TD
         Q{"candidates left and budget left?"}
         A1["measure baseline → shut it down → build candidate"]
         A2["measure candidate; up to N paired rounds,<br/>alternating A→B / B→A"]
-        A3{"mean gain > max(2 × floor × factor, 1%)?"}
+        A3{"mean gain > max(2 × noise floor × factor, 1%)?"}
         Q -->|yes| A1 --> A2 --> A3
         A3 -->|yes| KEEP["keep: candidate is the new baseline"]
         A3 -->|no| BACK["roll back: rebuild baseline"]
@@ -215,7 +215,7 @@ Two Kimi K2.5 runs at TP8 did hang at the first labelled decode, and the cause i
 **The keep rule: beat this run's own noise** (`--validation N`, default 2, or `GITM_VALIDATION`).
 1. **The run measures its noise.** Before the first candidate, the baseline is measured N + 2 times: the running engine, then N + 1 rebuilds. The first measurement is a warm-up and is left out: on Kimi K2.5 the first engine after the opening capture decoded 25% slower than every later build of the same configuration, and that one sample set the floor. Each later pair is an A/A sample: the same configuration on two builds. Every later re-measurement of the same baseline on a fresh build (after a rollback, or between rounds) adds another sample. The floor is the RMS of the samples. Calibration runs only with an engine-owned throughput probe, and within the budget.
 2. **Each candidate gets up to N paired rounds.** The order alternates (A then B, then B then A), so drift within a round cancels, and each extra round costs one build because the running engine is measured again. A clear loss stops after round 1. Hot-swapped and parallel-restart candidates get their rounds too, measured in place.
-3. **It's kept only if the mean of the rounds' B/A ratios beats `max(2 × floor × factor, minimum effect)`:**
+3. **It's kept only if the mean of the rounds' B/A ratios beats `max(2 × noise floor × factor, minimum effect)`:**
    - the factor is the exact noise of that mean, since neighbouring rounds share a build (two rounds give 0.87, not 1/√2);
    - the minimum effect is `GITM_MIN_EFFECT`, 1% by default;
    - until the first A/A sample exists, the threshold is 2%.

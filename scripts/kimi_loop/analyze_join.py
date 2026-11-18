@@ -143,7 +143,7 @@ def measured_vs_predicted(run: Path, out: Path):
     pred = {(r["config"], r["concurrency"]): r
             for r in json.loads(PREDICTED.read_text())["records"]}
     lines = ["# E2 — measured vs predicted floor", "",
-             "| config | c | meas tok/s | floor tok/s | residual | meas ITL p50 | ITL floor | meas TTFT p50 | TTFT floor |",
+             "| config | c | meas tok/s | ceiling tok/s | residual | meas ITL p50 | ITL floor | meas TTFT p50 | TTFT floor |",
              "|---|---|---|---|---|---|---|---|---|"]
     for f in sorted(d.glob("guidellm_*_c*.json")):
         m = re.match(r"guidellm_(\w+)_c(\d+)$", f.stem)
@@ -160,7 +160,7 @@ def measured_vs_predicted(run: Path, out: Path):
             f"| {cfg} | {c} | {fmt(t)} | {fl:.0f} | {resid} "
             f"| {fmt(g.get('itl_ms_p50'))} | {p['itl_floor_ms']:.2f} "
             f"| {fmt(g.get('ttft_ms_p50'))} | {p['ttft_floor_ms']:.1f} |")
-    lines += ["", "residual = floor/measured on throughput: 1.0 is vendor peak; "
+    lines += ["", "residual = ceiling/measured on throughput: 1.0 is vendor peak; "
               "the gap is what E7 decomposes into host vs device."]
     (out / "measured_vs_predicted.md").write_text("\n".join(lines) + "\n")
     print("measured_vs_predicted.md written")

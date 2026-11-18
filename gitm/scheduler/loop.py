@@ -691,8 +691,8 @@ def _batch_config_from_stats(sched: Any) -> tuple[Any, str | None]:
 
     ``kv_cache_len`` is deliberately left at its default: nothing in the sampled
     stats gives a token count (``peak_gpu_cache_usage`` is a fraction of blocks,
-    not a length), and inventing one would move the full-attention ceiling on a
-    guess. Sourcing it is tracked separately.
+    not a length), and inventing one would move the full-attention ops' roofline
+    bound on a guess. Sourcing it is tracked separately.
     """
     from gitm.planner.roofline import BatchConfig
 
@@ -957,8 +957,8 @@ def _record_graph_basis(
     ``approximate`` was the first reading, on the same grounds as hardware —
     same model, stated default — but the measured gap on an MoE decode is ~30x
     (5.1 ms/step predicted against ~157 ms observed, 74% of kernels matching no
-    graph op, 99.96% of residuals violating). A ceiling an order of magnitude
-    under the floor describes this run no better than the wrong model does: every
+    graph op, 99.96% of residuals violating). A predicted floor an order of
+    magnitude too low describes this run no better than the wrong model does: every
     deviation computed against it is noise rather than a measurement with error
     bars. So it belongs with the default dense graph, and it ``AFFECTS_CLAIMS``
     as well as residuals, because the ranking reads the table it poisons.

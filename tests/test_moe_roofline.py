@@ -277,7 +277,7 @@ def test_dense_model_has_no_moe_layers():
 
 def test_dense_layers_are_priced_as_dense_in_the_graph():
     """A dense block inside an MoE model must use dense FFN arithmetic — pricing
-    it as MoE would inflate the predicted ceiling for that layer."""
+    it as MoE would inflate the roofline bound of that layer's FFN."""
     m = ModelSpec(hidden=2048, n_layers=4, intermediate=768, num_experts=256,
                   experts_per_token=8, moe_intermediate=768, first_dense_layers=2)
     g = predict_graph(m, H100, BatchConfig(batch=16))

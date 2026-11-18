@@ -7,7 +7,7 @@ SKU, and writes per-point predictions:
 
   * decode-step floor (ms) and its per-op breakdown -> the ITL floor
   * prefill-chunk floor x chunk count            -> the TTFT floor
-  * throughput floor (tok/s) at each concurrency
+  * throughput ceiling (tok/s) at each concurrency
 
 Outputs (evidence/kimi-mi355x/predicted/):
   predicted_sweep.json   one record per (config, concurrency) — the file
@@ -118,7 +118,7 @@ def main() -> int:
     lines = [
         f"# Predicted floors — {MODEL} @ {TP}x{SKU}",
         "",
-        "| config | prompt/output | c | ITL floor (ms) | TTFT floor (ms) | floor tok/s |",
+        "| config | prompt/output | c | ITL floor (ms) | TTFT floor (ms) | ceiling tok/s |",
         "|---|---|---|---|---|---|",
     ]
     for r in records:

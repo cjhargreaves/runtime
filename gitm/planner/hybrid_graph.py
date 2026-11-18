@@ -782,7 +782,7 @@ def _emit_moe(
     # The router runs in fp32 on several checkpoints (an explicit ``.float()``
     # cast) while the block around it is fp8. It is a small GEMM, but fp32 has
     # its own — far lower — peak, so pricing it at the weight dtype picks the
-    # wrong ceiling for it.
+    # wrong roofline bound for it.
     f, b = _linear(positions, h, spec.num_experts, aw, ww)
     add("moe_router", f, b, spec.dtype_for("moe_router", spec.weight_dtype))
 

@@ -61,9 +61,9 @@ and reverted.
 
 The class picks *which* levers to try; the residual target picks *where* to aim
 them. `largest_residual(res)` takes the residuals the attribution phase already
-computed (`gitm/optimizer/monitor.residuals` → the gap-vs-ceiling
+computed (`gitm/optimizer/monitor.residuals` → the gap-vs-roofline-bound
 `r_kt = (t_obs − t_pred)/t_pred`), aggregates them per op, and returns the op
-whose kernels run furthest **over** the predicted ceiling — the biggest gap.
+whose kernels run furthest **over** their roofline bound — the biggest gap.
 
 Two things this deliberately is **not**:
 - not within-kernel-type jitter, each kernel against the median of its own name
