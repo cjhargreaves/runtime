@@ -197,14 +197,14 @@ def test_apply_from_file_with_config(tmp_path):
     assert yaml.safe_load(target.read_text())["block_size"] == 16
 
 
-# --- library now carries the 22 curated levers ------------------------------
+# --- library now carries the 23 curated levers ------------------------------
 
 
 def test_library_has_validated_levers_with_values():
     from gitm.kernels import load_library
 
     specs = load_library()
-    assert len(specs) == 22
+    assert len(specs) == 23
     for s in specs:
         assert s.value is not None, f"{s.name} missing value"
         assert s.expected_delta_lo <= s.expected_delta_mean <= s.expected_delta_hi

@@ -31,7 +31,7 @@ def test_requires_collective_and_interconnect():
 
 def test_library_is_vllm_decode_only():
     specs = load_library()
-    assert len(specs) == 22
+    assert len(specs) == 23
     assert all(s.applicability.workloads == ["vllm-decode"] for s in specs)
     assert {s.name for s in load_library(workload="vllm-decode")} == {s.name for s in specs}
     assert load_library(workload="kitti") == []

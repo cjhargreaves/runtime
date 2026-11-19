@@ -196,6 +196,29 @@ interventions:
       notes: Changes scheduling shape; validate the stream-concurrency invariant after apply.
     review: null
 
+  - name: long_prefill_token_threshold_2048
+    lever_class: 1
+    # Moves live on an engine launched with LiveAsyncScheduler and GITM_LIVE_LEVERS
+    # (any value up to max_model_len, jobs 454/457). restart until the loop calls request_levers.
+    restart_cost: restart
+    summary: Cap how many prompt tokens one long request may prefill per step, so
+      a long prompt can't take the whole budget and stall decodes behind it.
+    knob: long_prefill_token_threshold
+    value: 2048  # vLLM's default 0 is no cap; one value until a sweep picks better
+    whole_step: true  # changes the prefill/decode mix every step runs
+    expected_delta_mean: 0.02
+    expected_delta_lo: -0.03
+    expected_delta_hi: 0.06
+    source: https://docs.vllm.ai/en/latest/api/vllm/config/scheduler.html
+    applicability:
+      workloads: [vllm-decode]
+      other: Needs chunked prefill on. Only matters when long prompts and decodes share a step.
+    safety:
+      tier: low_risk
+      requires_rollback_window_s: 60
+      notes: Pure scheduling; no numerics change. Can raise TTFT for long prompts.
+    review: null
+
   - name: enable_prefix_caching
     lever_class: 1
     restart_cost: restart
