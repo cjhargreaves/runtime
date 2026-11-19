@@ -1,0 +1,185 @@
+"""Telemetry snapshot from collector rows (gitm.agents.telemetry_snapshot, ENG-248).
+
+Rows in the collector's shape (collector/src/aggregator.cpp): gauges every tick, one series
+per DP rank; counters and histograms as one delta per window; bucket rows carry ``le``, the
+sum row carries ``sample_count``.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from gitm.agents.telemetry_snapshot import snapshot
+
+T0 = 1_793_000_000.0
+BUCKETS = {"0.1": 10, "0.5": 60, "1.0": 90, "+Inf": 100}  # cumulative, 100 observations
+
+
+class Store:
+    def __init__(self, engine="vllm", seconds=10.0):
+        self.engine, self.rows = engine, []
+        self.windows = [{"window_id": "w1", "host_name": "h1", "engine_name": engine,
+                         "window_start": T0, "window_end": T0 + seconds}]
+
+    def row(self, key, value, ts=T0 + 10, window="w1", **extra):
+        self.rows.append({"window_id": window, "host_name": "h1", "sample_ts": ts, "key": key,
+                          "value": value, **extra})
+
+    def gauge(self, key, per_tick, ranks=1):
+        for t, v in enumerate(per_tick):
+            for rank in range(ranks):
+                self.row(key, v / ranks, ts=T0 + t, attributes={"engine": str(rank)})
+
+    def hist(self, key, buckets=BUCKETS, total=None, count=100):
+        for le, n in buckets.items():
+            self.row(key, n, attributes={"le": le})
+        if total is not None:
+            self.row(key, total, sample_count=count)
+
+    def snap(self, **kw):
+        return snapshot(self.rows, self.windows, **kw)
+
+
+def vllm_store():
+    s = Store()
+    s.gauge("vllm.num_requests_running", [10, 20, 30, 40], ranks=2)
+    s.gauge("vllm.num_requests_waiting", [0, 0, 4, 8], ranks=2)
+    s.gauge("vllm.kv_cache_usage_perc", [0.5, 0.6, 1.8, 1.9], ranks=2)
+    s.row("vllm.num_preemptions", 5)
+    s.row("gen_ai.server.request.count", 40, attributes={"finished_reason": "stop"})
+    s.row("gen_ai.server.request.count", 10, attributes={"finished_reason": "length"})
+    s.row("gen_ai.server.request.count", 7, attributes={"finished_reason": "abort"})
+    s.hist("gen_ai.server.time_to_first_token", total=40.0)
+    s.hist("vllm.inter_token_latency")
+    s.row("gen_ai.server.time_per_output_token", 2.0, sample_count=50)
+    s.hist("vllm.request_prompt_tokens", {"128": 10, "1024": 60, "4096": 100, "+Inf": 100},
+           total=200_000)
+    s.hist("vllm.request_generation_tokens", {"64": 20, "256": 80, "1024": 100, "+Inf": 100},
+           total=20_000)
+    s.row("vllm.prefix_cache_queries", 1000)
+    s.row("vllm.prefix_cache_hits", 250)
+    return s
+
+
+def test_vllm_window_gives_every_field_the_store_can_show():
+    snap = vllm_store().snap(ttft_slo_s=0.5, tpot_slo_s=0.3, offered_rate=6.0)
+    f = snap.fields
+    # Gauges: DP ranks summed per tick, then percentiles over ticks.
+    assert f["running_p90"] == pytest.approx(37.0)
+    assert f["kv_p90"] == pytest.approx(1.87)
+    assert f["waiting_growth"] == pytest.approx(6.0)
+    # Counters over the window's 10 s; aborts aren't served.
+    assert f["preempt_per_s"] == pytest.approx(0.5)
+    assert f["served_rate"] == pytest.approx(5.0)
+    assert f["served_frac"] == pytest.approx(5.0 / 6.0)
+    # Buckets, interpolated: rank 50 sits 40/50 of the way through (0.1, 0.5].
+    assert f["ttft_p50"] == pytest.approx(0.42)
+    assert f["miss_ttft"] == pytest.approx(0.40)
+    assert f["miss_tpot"] == pytest.approx(0.65)  # ITL steps over 0.3 s
+    assert f["tpot_mean"] == pytest.approx(0.04)
+    assert f["in_out_ratio"] == pytest.approx(10.0)
+    assert f["prefix_hit"] == pytest.approx(0.25)
+    assert set(snap.missing) == {"tpot_p50", "tpot_p99", "stall_rate"}
+
+
+def test_a_quantile_past_the_last_finite_bound_reports_that_bound():
+    s = Store()
+    s.hist("gen_ai.server.time_to_first_token", {"0.1": 10, "1.0": 50, "+Inf": 100})
+    assert s.snap().fields["ttft_p99"] == 1.0
+
+
+def test_sglang_names_the_keys_it_lacks():
+    s = Store("sglang")
+    s.gauge("sglang.num_running_reqs", [8, 8])
+    s.gauge("sglang.radix_cache_hit_rate", [0.2, 0.4])
+    s.row("sglang.request_count", 30)
+    snap = s.snap(offered_rate=3.0)
+    assert snap.fields["served_frac"] == pytest.approx(1.0)
+    assert snap.fields["prefix_hit"] == pytest.approx(0.3)
+    for name in ("kv_p90", "preempt_per_s", "tpot_mean"):
+        assert "ENG-233" in snap.missing[name]
+    assert "no sglang.time_to_first_token rows" in snap.missing["ttft_p50"]
+
+
+def test_missing_inputs_are_named_never_zero():
+    snap = vllm_store().snap()
+    for name in ("miss_ttft", "miss_tpot"):
+        assert name not in snap.fields and snap.missing[name] == "no SLO target given"
+    assert "offered rate" in snap.missing["served_frac"]
+    empty = Store().snap()
+    assert empty.fields == {}
+    assert "no vllm.kv_cache_usage_perc rows" in empty.missing["kv_p90"]
+
+
+def test_rows_outside_the_windows_are_ignored():
+    s = vllm_store()
+    s.row("vllm.num_preemptions", 1000, window="other")
+    assert s.snap().fields["preempt_per_s"] == pytest.approx(0.5)
+
+
+def test_bad_rows_are_reported_and_dropped():
+    s = Store()
+    s.row("vllm.num_preemptions", float("nan"))
+    s.row("gen_ai.server.time_to_first_token", 3, attributes={"le": "soon"})
+    snap = s.snap()
+    assert len(snap.problems) == 2 and "preempt_per_s" in snap.missing
+
+
+def test_two_engines_are_refused():
+    s = Store()
+    s.windows.append({**s.windows[0], "window_id": "w2", "engine_name": "sglang"})
+    with pytest.raises(ValueError, match="one engine"):
+        s.snap()
+
+
+def test_zero_observations_are_named_as_such():
+    s = Store()
+    s.hist("gen_ai.server.time_to_first_token", {"0.1": 0, "+Inf": 0})
+    s.row("vllm.prefix_cache_queries", 0)
+    s.row("vllm.prefix_cache_hits", 0)
+    snap = s.snap(ttft_slo_s=1.0)
+    assert snap.missing["ttft_p50"] == "no ttft observations in these windows"
+    assert snap.missing["miss_ttft"] == "no ttft observations in these windows"
+    assert snap.missing["prefix_hit"] == "no prefix-cache queries in these windows"
+
+
+def test_a_window_without_deltas_is_left_out_of_the_rates():
+    # w2 was swept closed with gauges only: counting its 10 s would halve served_rate.
+    s = vllm_store()
+    s.windows.append({**s.windows[0], "window_id": "w2", "window_start": T0 + 10,
+                      "window_end": T0 + 20})
+    s.row("vllm.num_requests_running", 50, ts=T0 + 12, window="w2")
+    snap = s.snap(offered_rate=5.0)
+    assert snap.fields["served_rate"] == pytest.approx(5.0)
+    assert snap.seconds == pytest.approx(10.0)
+    assert any("window w2" in p for p in snap.problems)
+
+
+def test_errored_requests_are_not_served():
+    s = Store()
+    s.row("gen_ai.server.request.count", 40, attributes={"finished_reason": "stop"})
+    s.row("gen_ai.server.request.count", 10, attributes={"finished_reason": "error"})
+    assert s.snap().fields["served_rate"] == pytest.approx(4.0)
+
+
+def test_attributes_as_json_text_are_read():
+    s = Store()
+    for le, n in BUCKETS.items():
+        s.row("gen_ai.server.time_to_first_token", n, attributes=f'{{"le": "{le}"}}')
+    assert s.snap().fields["ttft_p50"] == pytest.approx(0.42)
+
+
+def test_prefix_hit_without_hit_rows_is_missing_not_zero():
+    s = Store()
+    s.row("vllm.prefix_cache_queries", 1000)
+    snap = s.snap()
+    assert "prefix_hit" not in snap.fields
+    assert "vllm.prefix_cache_hits" in snap.missing["prefix_hit"]
+
+
+@pytest.mark.parametrize("change", [{"engine_name": "tgi"}, {"window_end": "not a time"}])
+def test_bad_windows_raise(change):
+    s = Store()
+    s.windows[0].update(change)
+    with pytest.raises(ValueError):
+        s.snap()
