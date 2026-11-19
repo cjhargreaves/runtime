@@ -36,11 +36,21 @@ def test_rows_are_one_per_request_in_order_on_the_wall_clock(trace):
     recs, notes = lr.records_from_detailed(detailed(trace), trace, anchor)
     assert len(recs) == len(trace.requests)
     for r, req in zip(recs, trace.requests, strict=True):
-        assert r.arrival_wall_s == pytest.approx(anchor + req.arrival_s)
+        assert r.arrival_wall_s - anchor == pytest.approx(req.arrival_s, abs=1e-6)
         assert r.ttft_s == pytest.approx(0.2)
         assert r.finished_wall_s == pytest.approx(r.first_token_wall_s + 0.09)
         assert r.n_output_tokens == 10
     assert not notes
+
+
+def test_rows_from_a_window_that_starts_after_zero_are_not_early():
+    # bench sends request 0 at the anchor plus its own arrival time, not at the anchor.
+    window = slice_trace(varying_trace(), 3.0, 9.0)
+    assert window.requests[0].arrival_s > 0
+    anchor = time.time()
+    recs, _ = lr.records_from_detailed(detailed(window), window, anchor)
+    for r, req in zip(recs, window.requests, strict=True):
+        assert r.arrival_wall_s - anchor == pytest.approx(req.arrival_s, abs=1e-6)
 
 
 def test_a_failed_request_stays_a_row_with_no_first_token(trace):

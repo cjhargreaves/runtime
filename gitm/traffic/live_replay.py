@@ -9,8 +9,8 @@ on the ``time.time()`` clock, and they have to include the requests that failed.
 this process launched ``bench`` would be wrong by the bench start-up: importing vLLM,
 building the tokenizer and the initial single-prompt test run all happen *before* the
 first trace request, and that is tens of seconds, which is bigger than a window. So the
-anchor is the moment ``bench`` prints ``Starting main benchmark run``, which it does just
-before it starts its clock. If that line never shows up the launch time is used and a
+anchor is the moment ``bench`` prints ``Starting main benchmark run``, which it does shortly
+before it starts its clock (two ``/metrics`` reads, tens of ms, more with ``--profile``). If that line never shows up the launch time is used and a
 note says the rows are off by the start-up.
 
 A failed request stays a row with no first token. It is not retried and it counts against
@@ -113,11 +113,12 @@ def records_from_detailed(
 ) -> tuple[list[RequestRecord], list[str]]:
     """Turn a ``bench serve --save-detailed`` result into one row per trace request.
 
-    ``anchor_wall_s`` is the wall time of bench's first request slot. Request ``i`` arrived
-    at ``anchor + (start_times[i] - start_times[0])`` and finished ``latencies[i]`` later (the
-    same columns :func:`gitm.optimizer.goodput.records_from_bench` reads, which this should
-    become a thin wrapper over once that lands); the trace is re-based to its first
-    arrival, so that first slot is at 0. A request with an error, or no first token, is a
+    ``anchor_wall_s`` is the wall time of trace time 0, when bench starts its clock. The
+    timed-trace file keeps the trace's own arrival times, so request 0 goes out at
+    ``anchor + arrival_s[0]`` (not 0 for a window cut out of a longer trace), and request ``i``
+    at ``anchor + arrival_s[0] + (start_times[i] - start_times[0])``. It finished
+    ``latencies[i]`` later (the same columns :func:`gitm.optimizer.goodput.records_from_bench`
+    reads, which this should become a thin wrapper over once that lands). A request with an error, or no first token, is a
     row with ``first_token_wall_s=None`` and ``n_output_tokens=0``.
 
     Returns ``([], notes)`` when the result cannot be lined up with the trace (a missing
@@ -162,7 +163,7 @@ def records_from_detailed(
 
     records: list[RequestRecord] = []
     for i in range(n):
-        arrival = anchor_wall_s + (starts[i] - starts[0])
+        arrival = anchor_wall_s + trace.requests[0].arrival_s + (starts[i] - starts[0])
         if failed[i]:
             records.append(RequestRecord(arrival_wall_s=arrival))
             continue
@@ -193,9 +194,9 @@ def replay(
     No concurrency cap: the point is real arrival times. Raises before firing anything if
     vLLM is too old or the server is not answering (``run_replay``'s own guards).
 
-    ``on_anchor(wall_s)`` is called as soon as bench starts its clock, with the same time
-    the rows are anchored to, so a runner can open its first window then instead of
-    polling. It runs on a reader thread and must not block.
+    ``on_anchor(wall_s)`` is called as soon as bench starts its clock, with the wall time of
+    trace time 0 (the first request goes out at ``wall_s + trace.requests[0].arrival_s``), so a
+    runner can open its first window then instead of polling. It runs on a reader thread and must not block.
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
