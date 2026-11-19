@@ -430,40 +430,54 @@ TEST_CASE("every window the loop writes says which model, engine and version it 
     probe.clean();
 }
 
-TEST_CASE("the loop reports its own cost: stages, memory, threads, and a whole-run summary") {
-    auto c = config();
-    c.tick = 20ms;
-    c.self_cost = true;
-    c.self_cost_interval = 0s;  // summary only, no periodic lines in the test output
-    const auto aliases = table();
-    ScrapeLoop loop(c, aliases, std::make_unique<GrowingEndpoint>(),
-                    []() -> std::unique_ptr<gitm::Database> { throw std::runtime_error("db not needed"); });
-    loop.start();
-    std::this_thread::sleep_for(400ms);
-    loop.stop();
+TEST_CASE("each closed window stores the loop's own cost over its ticks") {
+    dbtest::Probe probe;
+    if (!probe.ok()) SKIP("local Postgres not reachable");
+    probe.clean();
 
-    const auto j = nlohmann::json::parse(loop.self_cost_summary());
-    REQUIRE(j["ticks"] == loop.stats().ticks.load());
-    REQUIRE(j["ticks"].get<int>() >= 10);
-    REQUIRE(j["host.name"] == dbtest::kTestHost);
-    REQUIRE(j["gitm.collector.process.rss_bytes"]["max"].get<double>() > 1'000'000);
-    REQUIRE(j["gitm.collector.process.thread_count"]["max"].get<int>() >= 2);  // scrape + writer (+ main)
-    REQUIRE(j["gitm.collector.tick.duration_ms"]["mean"].get<double>() >= 0);
-    REQUIRE(j["gitm.collector.tick.duration_ms"].contains("p95"));
-    REQUIRE(j["gitm.collector.stage.duration_ms"].contains("prom_scrape"));
-    REQUIRE(j["gitm.collector.stage.duration_ms"].contains("merge"));
-    REQUIRE(j["gitm.collector.stage.duration_ms"].contains("emit"));
-    REQUIRE(j["gitm.collector.dropped_count"] == 0);
+    auto c = config();
+    c.self_cost = true;
+    const auto aliases = table();
+    {
+        ScrapeLoop loop(c, aliases, std::make_unique<GrowingEndpoint>(),
+                        [] { return std::make_unique<gitm::Database>(dbtest::conninfo()); });
+        loop.start();
+        std::this_thread::sleep_for(700ms);
+        loop.stop();
+        REQUIRE(loop.stats().write_errors == 0);
+    }
+
+    const std::string host = "host_name='" + dbtest::kTestHost + "'";
+    REQUIRE(std::stoi(probe.scalar("SELECT count(*) FROM windows WHERE " + host + " AND ticks_expected IS NOT NULL")) >= 2);
+    // Every closed window has its own cost; an open one would have NULL.
+    REQUIRE(probe.scalar("SELECT bool_and(self_tick_ms_mean IS NOT NULL) FROM windows WHERE " + host +
+                         " AND ticks_expected IS NOT NULL") == "t");
+    REQUIRE(probe.scalar("SELECT bool_and(self_tick_ms_mean > 0 AND self_tick_ms_max >= self_tick_ms_mean"
+                         " AND self_rss_bytes_max > 1000000 AND self_rss_bytes_max >= self_rss_bytes_last"
+                         " AND self_threads_max >= 2 AND self_cpu_percent_max >= self_cpu_percent_mean"
+                         " AND self_prom_scrape_ms_mean >= 0 AND self_merge_ms_mean >= 0 AND self_emit_ms_mean >= 0)"
+                         " FROM windows WHERE " + host + " AND ticks_expected IS NOT NULL") == "t");
+    probe.clean();
 }
 
-TEST_CASE("without self_cost the summary is empty and nothing is measured") {
+TEST_CASE("without self_cost the windows close with their self-cost columns NULL") {
+    dbtest::Probe probe;
+    if (!probe.ok()) SKIP("local Postgres not reachable");
+    probe.clean();
+
     const auto aliases = table();
-    ScrapeLoop loop(config(), aliases, std::make_unique<GrowingEndpoint>(),
-                    []() -> std::unique_ptr<gitm::Database> { throw std::runtime_error("db not needed"); });
-    loop.start();
-    std::this_thread::sleep_for(100ms);
-    loop.stop();
-    REQUIRE(loop.self_cost_summary().empty());
+    {
+        ScrapeLoop loop(config(), aliases, std::make_unique<GrowingEndpoint>(),
+                        [] { return std::make_unique<gitm::Database>(dbtest::conninfo()); });
+        loop.start();
+        std::this_thread::sleep_for(500ms);
+        loop.stop();
+    }
+    const std::string host = "host_name='" + dbtest::kTestHost + "'";
+    REQUIRE(std::stoi(probe.scalar("SELECT count(*) FROM windows WHERE " + host + " AND ticks_expected IS NOT NULL")) >= 1);
+    REQUIRE(probe.scalar("SELECT bool_and(self_tick_ms_mean IS NULL AND self_rss_bytes_max IS NULL) FROM windows WHERE " +
+                         host) == "t");
+    probe.clean();
 }
 
 TEST_CASE("a batch lost to a write error is counted in its window's coverage, and the window still knows its source") {
@@ -878,5 +892,36 @@ TEST_CASE("a closing batch whose insert committed before the connection was lost
                          " GROUP BY window_id, key, device_id, link_id, sample_ts, attributes::text HAVING count(*) > 1) t") == "0");
     REQUIRE(probe.scalar("SELECT count(*) FROM windows WHERE " + host) ==
             probe.scalar("SELECT count(DISTINCT window_start) FROM windows WHERE " + host));
+    probe.clean();
+}
+
+TEST_CASE("with no engine the loop writes GPU-only windows, and a failed GPU read is the tick's failure") {
+    dbtest::Probe probe;
+    if (!probe.ok()) SKIP("local Postgres not reachable");
+    probe.clean();
+
+    const auto none = gitm::AliasTable::none();
+    const auto fields = gitm::FieldTable::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "dcgm_fields.json");
+    auto source = std::make_unique<RestartedHostEngine>(fields.ids(gitm::GpuEntity::Gpu), true);
+    {
+        ScrapeLoop loop(config(), none, nullptr, [] { return std::make_unique<gitm::Database>(dbtest::conninfo()); },
+                        std::move(source), &fields);
+        loop.start();
+        std::this_thread::sleep_for(700ms);
+        loop.stop();
+        REQUIRE(loop.stats().gpu_read_failures == 1);  // the first read, before the reconnect
+        REQUIRE(loop.stats().scrape_failures == 1);    // counted as the tick's failure too
+        REQUIRE(loop.stats().write_errors == 0);
+    }
+
+    const std::string host = "host_name='" + dbtest::kTestHost + "'";
+    REQUIRE(std::stoi(probe.scalar("SELECT count(*) FROM windows WHERE " + host + " AND ticks_expected IS NOT NULL")) >= 2);
+    REQUIRE(probe.scalar("SELECT bool_and(engine_name IS NULL AND model_name IS NULL AND engine_version IS NULL) "
+                         "FROM windows WHERE " + host) == "t");
+    REQUIRE(probe.scalar("SELECT count(DISTINCT device_id) FROM metrics WHERE " + host +
+                         " AND key='hw.gpu.utilization'") == "2");
+    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key NOT LIKE 'hw.gpu.%' "
+                         "AND key NOT LIKE 'nvidia.%'") == "0");  // nothing from an engine
+    REQUIRE(std::stoi(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key='nvidia.throttle_time'")) > 0);
     probe.clean();
 }

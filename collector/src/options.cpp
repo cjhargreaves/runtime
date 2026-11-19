@@ -2,11 +2,33 @@
 
 #include <algorithm>
 #include <charconv>
+#include <climits>
 #include <cstdlib>
+#include <filesystem>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace gitm {
 
+std::string executable_dir() {
+    std::error_code ec;
+#if defined(__APPLE__)
+    char buf[PATH_MAX];
+    std::uint32_t size = sizeof buf;
+    if (_NSGetExecutablePath(buf, &size) != 0) return ".";
+    const auto path = std::filesystem::weakly_canonical(buf, ec);
+#else
+    const auto path = std::filesystem::read_symlink("/proc/self/exe", ec);
+#endif
+    if (ec || path.empty()) return ".";
+    return path.parent_path().string();
+}
+
 void default_connect_timeout() { ::setenv("PGCONNECT_TIMEOUT", "5", 0); }
+
+std::string default_data_file(const std::string& name) { return executable_dir() + "/data/" + name; }
 
 namespace {
 
@@ -25,19 +47,23 @@ std::string usage() {
            "Attaches to a running vLLM or SGLang metrics endpoint and streams it into Postgres.\n"
            "With no --url it tries http://localhost:8000/metrics (vLLM), then http://localhost:30000/metrics (SGLang).\n"
            "\n"
+           "  --mode M             default (attach to an engine, exit if none), loop (the same, and print what it\n"
+           "                       attached to on stdout for the loop that started it) or gpu-only (no engine;\n"
+           "                       needs --gpu-source fake or dcgm; ignores --url and --aliases)\n"
            "  --url URL            full metrics URL, e.g. http://localhost:8000/metrics (default: probe the two ports above)\n"
-           "  --db URL             Postgres connection string (default: $GITM_PG_URL)\n"
+           "  --db URL             Postgres connection string (default: $GITM_PG_URL, else the local socket as the OS user:\n"
+           "                       host=/var/run/postgresql dbname=gitm)\n"
            "  --host NAME          host_name recorded on every row (default: this machine's name)\n"
-           "  --aliases FILE       alias table JSON (default: the one for the detected engine, from collector/data)\n"
+           "  --aliases FILE       alias table JSON (default: the one for the detected engine, from data/ beside the binary)\n"
            "  --gpu-source S       GPU readings: none (default), fake (synthetic, for testing) or dcgm (needs a build with DCGM)\n"
-           "  --gpu-fields FILE    DCGM field table JSON (default: the one built from collector/data)\n"
+           "  --gpu-fields FILE    DCGM field table JSON (default: dcgm_fields.json from data/ beside the binary)\n"
            "  --dcgm-host HOST     nv-hostengine for --gpu-source dcgm, HOST or HOST:PORT (default localhost)\n"
-           "  --window-s N         window length in seconds (default 120)\n"
+           "  --window-ms N        window length in milliseconds, at least one tick (default 120000)\n"
+           "  --window-s N         the same, in seconds; pass one of the two\n"
            "  --tick-ms N          scrape interval in milliseconds (default 1000)\n"
            "  --timeout-ms N       per-scrape timeout (default: 4 x tick, at most 10000)\n"
            "  --max-queue N        batches buffered for the writer before dropping (default 1024)\n"
-           "  --stats-interval-s N print loop counters to stderr every N seconds (default: only at exit)\n"
-           "  --self-cost-interval-s N  log the collector's own CPU/memory/timings every N seconds (default 10, 0 = summary at exit only)\n"
+           "  --stats-interval-s N print loop counters to stderr every N seconds (default 60, 0 = totals at exit only)\n"
            "  --help\n";
 }
 
@@ -45,6 +71,8 @@ std::optional<Options> parse_options(const std::vector<std::string>& args, const
                                      const std::string& default_host, const std::string& default_aliases,
                                      const std::string& default_gpu_fields, std::string& error) {
     Options o;
+    bool aliases_given = false;
+    std::string window_flag;  // whichever of --window-s / --window-ms came first
     o.db_url = env_db_url;
     o.host_name = default_host;
     o.aliases_path = default_aliases;
@@ -69,10 +97,19 @@ std::optional<Options> parse_options(const std::vector<std::string>& args, const
         };
 
         long long n = 0;
-        if (flag == "--url") o.url = value;
+        if (flag == "--mode") {
+            if (value != "default" && value != "loop" && value != "gpu-only") {
+                error = "unknown --mode '" + value + "' (default, loop, gpu-only)";
+                return std::nullopt;
+            }
+            o.mode = value;
+        } else if (flag == "--url") o.url = value;
         else if (flag == "--db") o.db_url = value;
         else if (flag == "--host") o.host_name = value;
-        else if (flag == "--aliases") o.aliases_path = value;
+        else if (flag == "--aliases") {
+            o.aliases_path = value;
+            aliases_given = true;
+        }
         else if (flag == "--gpu-fields") o.gpu_fields_path = value;
         else if (flag == "--dcgm-host") o.dcgm_host = value;
         else if (flag == "--gpu-source") {
@@ -93,9 +130,15 @@ std::optional<Options> parse_options(const std::vector<std::string>& args, const
 #endif
             o.gpu_source = value;
         }
-        else if (flag == "--window-s") {
+        else if (flag == "--window-s" || flag == "--window-ms") {
+            if (!window_flag.empty() && flag != window_flag) {
+                error = "--window-s and --window-ms are the same setting; pass one";
+                return std::nullopt;
+            }
+            window_flag = flag;
             if (!number(n)) return std::nullopt;
-            o.window = std::chrono::seconds(n);
+            o.window = flag == "--window-s" ? std::chrono::milliseconds(std::chrono::seconds(n))
+                                            : std::chrono::milliseconds(n);
         } else if (flag == "--tick-ms") {
             if (!number(n)) return std::nullopt;
             o.tick = std::chrono::milliseconds(n);
@@ -105,14 +148,11 @@ std::optional<Options> parse_options(const std::vector<std::string>& args, const
         } else if (flag == "--max-queue") {
             if (!number(n)) return std::nullopt;
             o.max_queue = static_cast<std::size_t>(n);
-        } else if (flag == "--self-cost-interval-s") {
-            // 0 is allowed here (it turns the periodic lines off), unlike the other numbers.
-            if (value == "0") o.self_cost_interval = std::chrono::seconds(0);
-            else if (!number(n)) return std::nullopt;
-            else o.self_cost_interval = std::chrono::seconds(n);
         } else if (flag == "--stats-interval-s") {
-            if (!number(n)) return std::nullopt;
-            o.stats_interval = std::chrono::seconds(n);
+            // 0 is allowed here (final totals only), unlike the other numbers.
+            if (value == "0") o.stats_interval = std::chrono::seconds(0);
+            else if (!number(n)) return std::nullopt;
+            else o.stats_interval = std::chrono::seconds(n);
         } else {
             error = "unknown option " + flag;
             return std::nullopt;
@@ -123,8 +163,19 @@ std::optional<Options> parse_options(const std::vector<std::string>& args, const
         error = "no database: pass --db or set GITM_PG_URL";
         return std::nullopt;
     }
+    if (o.mode == "gpu-only") {
+        if (o.gpu_source == "none") {
+            error = "--mode gpu-only needs --gpu-source fake or dcgm";
+            return std::nullopt;
+        }
+        // There is no engine to read, so these have nothing to say.
+        if (!o.url.empty()) o.ignored.push_back("--url");
+        if (aliases_given) o.ignored.push_back("--aliases");
+        o.url.clear();
+        o.aliases_path.clear();
+    }
     if (o.window < o.tick) {
-        error = "--window-s must be at least one tick";
+        error = "the window must be at least one tick (--tick-ms)";
         return std::nullopt;
     }
     if (o.fetch_timeout.count() == 0)

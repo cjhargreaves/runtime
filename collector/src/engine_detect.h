@@ -30,6 +30,10 @@ inline constexpr const char* kProbeUrls[] = {"http://localhost:8000/metrics",   
 // On failure returns nullopt and puts one line per URL tried, with the reason, in `error`.
 std::optional<Attachment> attach(const std::string& url, std::chrono::milliseconds timeout, std::string& error);
 
+// The one JSON line --mode loop prints on stdout once attached, so the loop that started the
+// collector learns which host label its rows carry: {"host_name":...,"engine":...,"metrics_url":...}.
+std::string attach_announcement(const std::string& host_name, const Attachment& attachment);
+
 // Asks the engine for its version. vLLM answers /version; for SGLang the endpoint is not yet verified,
 // so /get_server_info is tried first and /server_info second. The version is read from a top-level
 // "version" string in the JSON reply. Returns "" when nothing answered with one. `note` gets one

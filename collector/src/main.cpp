@@ -51,8 +51,8 @@ int main(int argc, char** argv) {
     gitm::default_connect_timeout();
     const char* env_db = std::getenv("GITM_PG_URL");
     std::string error;
-    auto options = gitm::parse_options({argv + 1, argv + argc}, env_db ? env_db : "", local_host_name(),
-                                             "", COLLECTOR_DEFAULT_GPU_FIELDS, error);
+    auto options = gitm::parse_options({argv + 1, argv + argc}, env_db && *env_db ? env_db : gitm::kDefaultDbUrl,
+                                       local_host_name(), "", gitm::default_data_file("dcgm_fields.json"), error);
     if (!options) {
         std::fprintf(stderr, "gitm-collector: %s\n\n%s", error.c_str(), gitm::usage().c_str());
         return 2;
@@ -68,39 +68,56 @@ int main(int argc, char** argv) {
         gitm::Database probe(db_url);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "gitm-collector: %s\n", e.what());
+        if (db_url == gitm::kDefaultDbUrl)
+            std::fprintf(stderr, "gitm-collector: that was the default (%s); set GITM_PG_URL or pass --db to use another\n",
+                         gitm::kDefaultDbUrl);
         return 1;
     }
+
+    const bool gpu_only = options->mode == "gpu-only";
+    const bool for_loop = options->mode == "loop";
+    for (const auto& flag : options->ignored)
+        std::fprintf(stderr, "gitm-collector: ignoring %s: --mode %s reads no engine\n", flag.c_str(),
+                     options->mode.c_str());
 
     // Find the engine and read its name from the metric-family prefix. With no --url this tries the
-    // vLLM then the SGLang default port on localhost.
+    // vLLM then the SGLang default port on localhost. --mode gpu-only expects none and skips this.
     // A dead remote host should not be written off early, so the probe waits the larger of 4 ticks and 10 s.
-    const auto probe_timeout = std::max(options->tick * 4, std::chrono::milliseconds(10000));
-    std::string attach_error;
-    const auto attachment = gitm::attach(options->url, probe_timeout, attach_error);
-    if (!attachment) {
-        std::fprintf(stderr, "gitm-collector: no engine metrics found:\n%s", attach_error.c_str());
-        std::fprintf(stderr, "gitm-collector: supply the engine's metrics URL with --url, e.g. --url %s\n",
-                     gitm::kProbeUrls[0]);
-        return 2;
-    }
-    options->url = attachment->url;
-    std::fprintf(stderr, "gitm-collector: found %s metrics at %s\n", gitm::engine_name(attachment->engine),
-                 options->url.c_str());
+    std::optional<gitm::Attachment> attachment;
+    gitm::AliasTable table = gitm::AliasTable::none();
+    if (!gpu_only) {
+        const auto probe_timeout = std::max(options->tick * 4, std::chrono::milliseconds(10000));
+        std::string attach_error;
+        attachment = gitm::attach(options->url, probe_timeout, attach_error);
+        if (!attachment) {
+            if (for_loop) {
+                std::fprintf(stderr, "gitm-collector: no engine found; tried:\n%s", attach_error.c_str());
+                return 2;
+            }
+            std::fprintf(stderr, "gitm-collector: no engine metrics found:\n%s", attach_error.c_str());
+            std::fprintf(stderr, "gitm-collector: supply the engine's metrics URL with --url, e.g. --url %s\n",
+                         gitm::kProbeUrls[0]);
+            return 2;
+        }
+        options->url = attachment->url;
+        std::fprintf(stderr, "gitm-collector: found %s metrics at %s\n", gitm::engine_name(attachment->engine),
+                     options->url.c_str());
 
-    const std::string aliases_path = !options->aliases_path.empty() ? options->aliases_path
-                                     : attachment->engine == gitm::Engine::Vllm ? COLLECTOR_VLLM_ALIASES
-                                                                                : COLLECTOR_SGLANG_ALIASES;
-    std::optional<gitm::AliasTable> table;
-    try {
-        table = gitm::AliasTable::load(aliases_path);
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "gitm-collector: %s\n", e.what());
-        return 1;
-    }
-    if (table->engine() != gitm::engine_name(attachment->engine)) {
-        std::fprintf(stderr, "gitm-collector: %s is the '%s' alias table but the endpoint serves %s metrics\n",
-                     aliases_path.c_str(), table->engine().c_str(), gitm::engine_name(attachment->engine));
-        return 2;
+        const std::string aliases_path = !options->aliases_path.empty() ? options->aliases_path
+                                         : gitm::default_data_file(attachment->engine == gitm::Engine::Vllm
+                                                                       ? "vllm_aliases.json"
+                                                                       : "sglang_aliases.json");
+        try {
+            table = gitm::AliasTable::load(aliases_path);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "gitm-collector: %s\n", e.what());
+            return 1;
+        }
+        if (table.engine() != gitm::engine_name(attachment->engine)) {
+            std::fprintf(stderr, "gitm-collector: %s is the '%s' alias table but the endpoint serves %s metrics\n",
+                         aliases_path.c_str(), table.engine().c_str(), gitm::engine_name(attachment->engine));
+            return 2;
+        }
     }
 
     std::optional<gitm::FieldTable> gpu_fields;
@@ -139,7 +156,6 @@ int main(int argc, char** argv) {
     config.window = options->window;
     config.max_queued_batches = options->max_queue;
     config.self_cost = true;
-    config.self_cost_interval = options->self_cost_interval;
 
     struct sigaction sa {};
     sa.sa_handler = on_signal;
@@ -147,13 +163,20 @@ int main(int argc, char** argv) {
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
 
-    gitm::ScrapeLoop loop(config, *table, std::make_unique<gitm::HttpFetcher>(options->url, options->fetch_timeout),
+    std::unique_ptr<gitm::Fetcher> fetcher;
+    if (!gpu_only) fetcher = std::make_unique<gitm::HttpFetcher>(options->url, options->fetch_timeout);
+    gitm::ScrapeLoop loop(config, table, std::move(fetcher),
                           [db_url] { return std::make_unique<gitm::Database>(db_url); }, std::move(gpu),
                           gpu_fields ? &*gpu_fields : nullptr);
 
-    // The version comes from an endpoint next to /metrics on the same server (which one depends on the engine).
-    // Probe once now and print what each endpoint said, so a new engine build's reply shape is visible.
-    {
+    if (gpu_only) {
+        std::fprintf(stderr, "gitm-collector: mode gpu-only: reading GPUs every %lld ms, %lld ms windows, host %s\n",
+                     static_cast<long long>(options->tick.count()),
+                     static_cast<long long>(options->window.count()),
+                     options->host_name.c_str());
+    } else {
+        // The version comes from an endpoint next to /metrics on the same server (which one depends on the engine).
+        // Probe once now and print what each endpoint said, so a new engine build's reply shape is visible.
         std::string note;
         const auto version = gitm::probe_version(attachment->engine, options->url, options->fetch_timeout, note);
         std::fprintf(stderr, "gitm-collector: engine version %s; endpoints tried:\n%s",
@@ -165,12 +188,17 @@ int main(int argc, char** argv) {
             std::string ignored;
             return gitm::probe_version(engine, url, timeout, ignored);
         });
-    }
 
-    std::fprintf(stderr, "gitm-collector: scraping %s every %lld ms, %lld s windows, host %s\n", options->url.c_str(),
-                 static_cast<long long>(options->tick.count()),
-                 static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(options->window).count()),
-                 options->host_name.c_str());
+        std::fprintf(stderr, "gitm-collector: mode %s: scraping %s every %lld ms, %lld ms windows, host %s\n",
+                     options->mode.c_str(), options->url.c_str(), static_cast<long long>(options->tick.count()),
+                     static_cast<long long>(options->window.count()),
+                     options->host_name.c_str());
+        // The loop that started this collector reads which host label its rows carry from here.
+        if (for_loop) {
+            std::printf("%s\n", gitm::attach_announcement(options->host_name, *attachment).c_str());
+            std::fflush(stdout);
+        }
+    }
     loop.start();
 
     auto next_stats = std::chrono::steady_clock::now() + options->stats_interval;
@@ -185,6 +213,5 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "gitm-collector: stopping, closing the open window\n");
     loop.stop();
     print_stats("final", loop.stats());
-    std::fprintf(stderr, "collector: self-cost summary %s\n", loop.self_cost_summary().c_str());
     return 0;
 }

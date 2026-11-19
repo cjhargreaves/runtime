@@ -28,6 +28,6 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
         libcurl4t64 libpq5 datacenter-gpu-manager-4-core=${DCGM_VERSION} \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/gitm-collector /usr/local/bin/gitm-collector
-# The binary's default alias and field tables are compiled in as paths under the source tree.
-COPY data /src/collector/data
+# The binary finds its alias and field tables in data/ beside it.
+COPY data /usr/local/bin/data
 ENTRYPOINT ["gitm-collector"]

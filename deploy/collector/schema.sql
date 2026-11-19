@@ -56,6 +56,21 @@ CREATE TABLE IF NOT EXISTS windows (
     ticks_skipped   integer,
     scrape_failures integer,
     batches_dropped integer,
+    -- The collector's own cost over the window's ticks, set when the window closes (NULL while open,
+    -- and on a window the stale sweep closed): CPU % of one core, memory, threads, tick and stage times.
+    self_cpu_percent_mean    double precision,
+    self_cpu_percent_max     double precision,
+    self_rss_bytes_last      bigint,
+    self_rss_bytes_max       bigint,
+    self_threads_last        integer,
+    self_threads_max         integer,
+    self_tick_ms_mean        double precision,
+    self_tick_ms_max         double precision,
+    self_prom_scrape_ms_mean double precision,
+    self_gpu_poll_ms_mean    double precision,
+    self_merge_ms_mean       double precision,
+    self_emit_ms_mean        double precision,
+    self_backlog_rows_max    bigint,
     inserted_at   timestamptz NOT NULL DEFAULT now(),
     updated_at    timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (window_id, window_start),
@@ -63,6 +78,23 @@ CREATE TABLE IF NOT EXISTS windows (
 ) PARTITION BY RANGE (window_start);
 
 CREATE TABLE IF NOT EXISTS windows_default PARTITION OF windows DEFAULT;
+
+-- A database made before the self-cost columns gets them here (CREATE TABLE IF NOT EXISTS skips an
+-- existing table). Apply this before starting a collector that writes them.
+ALTER TABLE windows
+    ADD COLUMN IF NOT EXISTS self_cpu_percent_mean double precision,
+    ADD COLUMN IF NOT EXISTS self_cpu_percent_max double precision,
+    ADD COLUMN IF NOT EXISTS self_rss_bytes_last bigint,
+    ADD COLUMN IF NOT EXISTS self_rss_bytes_max bigint,
+    ADD COLUMN IF NOT EXISTS self_threads_last integer,
+    ADD COLUMN IF NOT EXISTS self_threads_max integer,
+    ADD COLUMN IF NOT EXISTS self_tick_ms_mean double precision,
+    ADD COLUMN IF NOT EXISTS self_tick_ms_max double precision,
+    ADD COLUMN IF NOT EXISTS self_prom_scrape_ms_mean double precision,
+    ADD COLUMN IF NOT EXISTS self_gpu_poll_ms_mean double precision,
+    ADD COLUMN IF NOT EXISTS self_merge_ms_mean double precision,
+    ADD COLUMN IF NOT EXISTS self_emit_ms_mean double precision,
+    ADD COLUMN IF NOT EXISTS self_backlog_rows_max bigint;
 
 -- A window is identified by its host and start time. The collector's open_window inserts or finds
 -- the row, so a retry after a lost reply (the insert committed, the reply never arrived) cannot

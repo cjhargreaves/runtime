@@ -29,15 +29,13 @@ struct LoopConfig {
     // Batches waiting for the writer. When full, new batches are dropped and counted;
     // the scrape thread never waits on the database.
     std::size_t max_queued_batches = 1024;
-    // The collector's own CPU, memory and timings. Log-only; an interval of 0 keeps only the
-    // whole-run summary, available from ScrapeLoop::self_cost_summary() after stop().
+    // The collector's own CPU, memory and timings, stored on each window's row when it closes.
     bool self_cost = false;
     // The wall clock, replaceable so a test can make it jump. Empty means system_clock::now().
     std::function<TimePoint()> wall_clock;
     // How far the wall clock may run ahead of (or behind) the loop's own clock between two ticks
     // before it counts as a pause or a clock step. 0 means the larger of 5 s and 5 ticks.
     std::chrono::milliseconds pause_threshold{0};
-    std::chrono::seconds self_cost_interval{10};
     // After a failed GPU read the loop asks the source to reconnect, at most this often.
     std::chrono::milliseconds gpu_reconnect_interval{10000};
 };
@@ -71,6 +69,7 @@ public:
 
     // `gpu` and `gpu_fields` go together: the source is polled on every tick that the vLLM
     // scrape succeeds, and its rows join the same windows. `gpu_fields` must outlive the loop.
+    // A null `fetcher` means no engine (--mode gpu-only): the GPU poll alone drives each tick.
     ScrapeLoop(LoopConfig config, const AliasTable& table, std::unique_ptr<Fetcher> fetcher, DbFactory db_factory,
                std::unique_ptr<GpuSource> gpu = nullptr, const FieldTable* gpu_fields = nullptr);
     // Optional; call before start().
@@ -84,13 +83,12 @@ public:
     void stop();
 
     const Stats& stats() const { return stats_; }
-    // JSON for the whole run (empty unless config.self_cost); read it after stop().
-    const std::string& self_cost_summary() const { return self_cost_summary_; }
 
 private:
     void scrape_thread();
     void writer_thread();
     bool enqueue(Batch batch);  // false when the queue was full and the batch was dropped
+    SelfCost* self_cost_ = nullptr;  // the scrape thread's meter while it runs; enqueue puts its total on closing batches
     VersionProbe version_probe_;
     // Writer-thread state: the connection, the windows this process has open in the database, and
     // the closing batches that still have to reach it.
@@ -109,7 +107,6 @@ private:
     const FieldTable* gpu_fields_;
     Stats stats_;
     std::atomic<std::uint64_t> queued_rows_{0};
-    std::string self_cost_summary_;
 
     std::mutex stop_mu_;
     std::condition_variable stop_cv_;

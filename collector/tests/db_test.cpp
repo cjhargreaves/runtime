@@ -96,6 +96,39 @@ TEST_CASE("coverage is NULL while a window is open and stored when it closes") {
     REQUIRE(f.probe.scalar("SELECT extract(epoch FROM window_end-window_start)::int" + where) == "121");
 }
 
+TEST_CASE("close_window stores the collector's own cost, and leaves it NULL when there is none") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    const auto start = std::chrono::system_clock::now();
+    const auto of = [](const std::string& id) { return " FROM windows WHERE window_id='" + id + "'"; };
+
+    gitm::WindowSelfCost sc;
+    sc.cpu_percent_mean = 1.5;
+    sc.cpu_percent_max = 9.25;
+    sc.rss_bytes_last = 18'000'000;
+    sc.rss_bytes_max = 20'000'000'000;  // past 32 bits: the column is bigint
+    sc.threads_last = 5;
+    sc.threads_max = 6;
+    sc.tick_ms_mean = 0.4;
+    sc.tick_ms_max = 12.5;
+    sc.prom_scrape_ms_mean = 0.25;
+    sc.gpu_poll_ms_mean = 0.05;
+    sc.merge_ms_mean = 0.075;
+    sc.emit_ms_mean = 0.001;
+    sc.backlog_rows_max = 96;
+    const auto id = f.db->open_window(kTestHost, start, start + 120s);
+    f.db->close_window(id, start + 120s, gitm::WindowCoverage{}, sc);
+    REQUIRE(f.probe.scalar("SELECT concat_ws(',', self_cpu_percent_mean, self_cpu_percent_max, self_rss_bytes_last,"
+                           " self_rss_bytes_max, self_threads_last, self_threads_max, self_tick_ms_mean, self_tick_ms_max,"
+                           " self_prom_scrape_ms_mean, self_gpu_poll_ms_mean, self_merge_ms_mean, self_emit_ms_mean,"
+                           " self_backlog_rows_max)" + of(id)) ==
+            "1.5,9.25,18000000,20000000000,5,6,0.4,12.5,0.25,0.05,0.075,0.001,96");
+
+    const auto none = f.db->open_window(kTestHost, start + 1s, start + 121s);
+    f.db->close_window(none, start + 121s, gitm::WindowCoverage{});
+    REQUIRE(f.probe.scalar("SELECT self_tick_ms_mean IS NULL AND self_backlog_rows_max IS NULL" + of(none)) == "t");
+}
+
 TEST_CASE("closing without coverage leaves the coverage columns untouched") {
     DbFixture f;
     if (!f.db) SKIP("local Postgres not reachable");

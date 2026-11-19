@@ -10,7 +10,7 @@
 | GPU source | `--gpu-source dcgm` (DCGM 4.7 C API, 19 fields from `data/dcgm_fields.json`: power, temperature, utilization, clocks, throttle, ECC, profiling fractions, per-GPU NVLink totals), `fake` for tests, or `none`. |
 | Windows | Gauges are stored every tick; counters and histograms as one delta per window. Each `windows` row records host, model, engine name and version, and tick coverage (expected, taken, skipped, scrape failures, dropped batches). |
 | Writer | A separate thread writes to Postgres; the scrape thread never touches the DB. |
-| Self-cost | Process CPU, memory, threads, per-stage tick time, backlog and drops, logged every `--self-cost-interval-s` and summarized on clean exit. Log-only, not stored. |
+| Self-cost | Process CPU, memory, threads, tick and per-stage time, and writer backlog over each window's ticks, stored on its `windows` row when it closes (`self_*` columns). Not logged. |
 | Recovery | Closes windows left open by a hard kill at the next start, handles pauses and clock jumps, and closes a window at its last good scrape, with the deltas up to it, when a counter goes down (an engine or GPU restart). A Postgres outage loses no window: a closing batch that fails to write waits (up to 64 windows) and is retried before each new batch, so its deltas land after the database returns; only gauge batches written during the outage are lost, counted in the window's `batches_dropped` (the next tick reads gauges again). The stale-window sweep runs on every new connection and spares this process's open windows, so a window the collector gave up on is closed too. Each connect attempt is capped at 5 s (`PGCONNECT_TIMEOUT`, unless you set it, or `connect_timeout` in `--db`), and on shutdown with the database down gauge batches are skipped, so a Ctrl-C returns in about one timeout per closing batch. |
 
 Not in v1: kernel traces, OTLP spans, per-link NVLink, the optimization loop (the `run_records` table exists but is empty).
@@ -79,11 +79,10 @@ build/gitm-collector --url http://127.0.0.1:8000/metrics \
 | `--host` | | label stored on every window |
 | `--gpu-source` | `none` | `none`, `fake` or `dcgm` |
 | `--dcgm-host` | `localhost` | `host` or `host:port` of `nv-hostengine` |
-| `--window-s` | 120 | window length |
+| `--window-ms` / `--window-s` | 120000 / 120 | window length (pass one) |
 | `--tick-ms` | 1000 | poll period |
-| `--self-cost-interval-s` | 10 | `0` for the exit summary only |
 
-Stop with **one** Ctrl-C. That closes the open window and prints the self-cost summary. Run it on the same node as the engine, since overhead measured over a tunnel is the wrong machine's.
+Stop with **one** Ctrl-C. That closes the open window, with its self-cost. Run it on the same node as the engine, since overhead measured over a tunnel is the wrong machine's.
 
 ## Layout
 

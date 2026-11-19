@@ -5,12 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstring>
 #include <fstream>
-#include <sstream>
-
-#include <nlohmann/json.hpp>
+#include <string>
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -66,19 +62,19 @@ ProcessSample read_process_sample() {
     return s;
 }
 
-SelfCost::SelfCost(std::string host_name, long pid, std::chrono::seconds log_interval, Sink sink, Reader reader,
-                   Clock::time_point start)
-    : host_name_(std::move(host_name)),
-      pid_(pid),
-      interval_(log_interval),
-      sink_(std::move(sink)),
-      reader_(std::move(reader)),
-      start_(start),
-      last_record_(start),
-      interval_start_(start),
-      last_cpu_seconds_(reader_().cpu_seconds) {}
+SelfCost::SelfCost(Reader reader, Clock::time_point start)
+    : reader_(std::move(reader)), last_record_(start), last_cpu_seconds_(reader_().cpu_seconds) {}
 
-void SelfCost::add(Acc& a, const TickCost& t, double cpu_percent, const ProcessSample& s) {
+void SelfCost::record(const TickCost& t, Clock::time_point now) {
+    const auto sample = reader_();
+    const double wall = std::chrono::duration<double>(now - last_record_).count();
+    // CPU % of one core since the previous tick; a pause or a clock hiccup must not give nonsense.
+    const double cpu_percent =
+        wall > 0 ? std::max(0.0, 100.0 * (sample.cpu_seconds - last_cpu_seconds_) / wall) : 0.0;
+    last_cpu_seconds_ = sample.cpu_seconds;
+    last_record_ = now;
+
+    auto& a = acc_;
     ++a.n;
     a.tick_sum += t.tick_ms;
     a.tick_max = std::max(a.tick_max, t.tick_ms);
@@ -88,78 +84,33 @@ void SelfCost::add(Acc& a, const TickCost& t, double cpu_percent, const ProcessS
     a.emit_sum += t.emit_ms;
     a.cpu_sum += cpu_percent;
     a.cpu_max = std::max(a.cpu_max, cpu_percent);
-    a.rss_last = s.rss_bytes;
-    a.rss_max = std::max(a.rss_max, s.rss_bytes);
-    a.threads_last = s.threads;
-    a.threads_max = std::max(a.threads_max, s.threads);
+    a.rss_last = sample.rss_bytes;
+    a.rss_max = std::max(a.rss_max, sample.rss_bytes);
+    a.threads_last = sample.threads;
+    a.threads_max = std::max(a.threads_max, sample.threads);
     a.backlog_max = std::max(a.backlog_max, t.backlog_rows);
-    a.dropped_sum += t.dropped;
 }
 
-void SelfCost::record(const TickCost& tick, Clock::time_point now) {
-    const auto sample = reader_();
-    const double wall = std::chrono::duration<double>(now - last_record_).count();
-    // CPU % of one core since the previous tick; a pause or a clock hiccup must not give nonsense.
-    const double cpu_percent =
-        wall > 0 ? std::max(0.0, 100.0 * (sample.cpu_seconds - last_cpu_seconds_) / wall) : 0.0;
-    last_cpu_seconds_ = sample.cpu_seconds;
-    last_record_ = now;
-
-    add(interval_acc_, tick, cpu_percent, sample);
-    add(run_acc_, tick, cpu_percent, sample);
-    ++tick_hist_[tick_bucket(tick.tick_ms)];
-
-    if (interval_.count() > 0 && now - interval_start_ >= interval_) {
-        sink_(json(interval_acc_, std::chrono::duration<double>(now - interval_start_).count(), false));
-        interval_acc_ = Acc{};
-        interval_start_ = now;
-    }
-}
-
-// The smallest bucket whose upper bound is at least the value, so a percentile read back from the
-// buckets is never below the true one and is at most one bucket (5%) above it.
-std::size_t SelfCost::tick_bucket(double ms) {
-    if (!(ms > kTickMinMs)) return 0;
-    const auto i = static_cast<std::size_t>(std::ceil(std::log(ms / kTickMinMs) / std::log(kTickStep)));
-    return std::min(i, kTickBuckets - 1);
-}
-
-double SelfCost::tick_percentile(double fraction) const {
-    const auto rank = static_cast<std::uint64_t>(fraction * static_cast<double>(run_acc_.n - 1));  // 0-based
-    std::uint64_t seen = 0;
-    for (std::size_t i = 0; i < kTickBuckets; ++i) {
-        seen += tick_hist_[i];
-        if (seen > rank) return std::min(kTickMinMs * std::pow(kTickStep, static_cast<double>(i)), run_acc_.tick_max);
-    }
-    return run_acc_.tick_max;
-}
-
-std::string SelfCost::json(const Acc& a, double seconds, bool with_p95) const {
-    nlohmann::json j;
-    j["host.name"] = host_name_;
-    j["service.instance.id"] = host_name_ + ":" + std::to_string(pid_);
-    j["seconds"] = round3(seconds);
-    j["ticks"] = a.n;
-    const double n = a.n ? static_cast<double>(a.n) : 1.0;
-
-    j["gitm.collector.process.cpu_percent"] = {{"mean", round3(a.cpu_sum / n)}, {"max", round3(a.cpu_max)}};
-    j["gitm.collector.process.rss_bytes"] = {{"last", a.rss_last}, {"max", a.rss_max}};
-    j["gitm.collector.process.thread_count"] = {{"last", a.threads_last}, {"max", a.threads_max}};
-
-    nlohmann::json tick = {{"mean", round3(a.tick_sum / n)}, {"max", round3(a.tick_max)}};
-    if (with_p95 && a.n > 0) tick["p95"] = round3(tick_percentile(0.95));
-    j["gitm.collector.tick.duration_ms"] = tick;
-    j["gitm.collector.stage.duration_ms"] = {{"prom_scrape", round3(a.scrape_sum / n)},
-                                             {"gpu_poll", round3(a.gpu_sum / n)},
-                                             {"merge", round3(a.merge_sum / n)},
-                                             {"emit", round3(a.emit_sum / n)}};
-    j["gitm.collector.backlog_depth"] = {{"max", a.backlog_max}};
-    j["gitm.collector.dropped_count"] = a.dropped_sum;
-    return j.dump();
-}
-
-std::string SelfCost::summary(Clock::time_point now) const {
-    return json(run_acc_, std::chrono::duration<double>(now - start_).count(), true);
+std::optional<WindowSelfCost> SelfCost::take_window() {
+    const Acc a = acc_;
+    acc_ = Acc{};
+    if (a.n == 0) return std::nullopt;
+    const double n = static_cast<double>(a.n);
+    WindowSelfCost w;
+    w.cpu_percent_mean = round3(a.cpu_sum / n);
+    w.cpu_percent_max = round3(a.cpu_max);
+    w.rss_bytes_last = a.rss_last;
+    w.rss_bytes_max = a.rss_max;
+    w.threads_last = a.threads_last;
+    w.threads_max = a.threads_max;
+    w.tick_ms_mean = round3(a.tick_sum / n);
+    w.tick_ms_max = round3(a.tick_max);
+    w.prom_scrape_ms_mean = round3(a.scrape_sum / n);
+    w.gpu_poll_ms_mean = round3(a.gpu_sum / n);
+    w.merge_ms_mean = round3(a.merge_sum / n);
+    w.emit_ms_mean = round3(a.emit_sum / n);
+    w.backlog_rows_max = a.backlog_max;
+    return w;
 }
 
 }  // namespace gitm

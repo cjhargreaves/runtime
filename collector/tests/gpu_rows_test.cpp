@@ -313,6 +313,33 @@ TEST_CASE("a failed GPU poll leaves gauges missing and that window without GPU d
     REQUIRE(rows_for(next_boundary[0].rows, "nvidia.throttle_time").empty());
 }
 
+TEST_CASE("with no engine, GPU reads alone open and close windows, which name no engine") {
+    const auto fields = shipped();
+    const auto none = gitm::AliasTable::none();
+    gitm::FakeGpuSource src(2, fields.ids());
+    gitm::WindowAggregator agg(none, "host", 120s, 1s, &fields);
+    const std::vector<gitm::Sample> no_samples;
+
+    auto r0 = readings(src);
+    const auto first = agg.on_scrape(no_samples, t0, &r0);
+    REQUIRE(first.size() == 1);
+    REQUIRE(rows_for(first[0].rows, "hw.gpu.utilization").size() == 2);  // one per device
+    REQUIRE(first[0].source.has_value());
+    REQUIRE(first[0].source->engine_name.empty());
+    REQUIRE(first[0].source->model_name.empty());
+
+    auto r1 = readings(src);
+    const auto boundary = agg.on_scrape(no_samples, t0 + 120s, &r1);
+    REQUIRE(boundary.size() == 2);  // the closing batch, then the new window's gauges
+    REQUIRE(boundary[0].coverage.has_value());
+    REQUIRE(rows_for(boundary[0].rows, "nvidia.throttle_time").size() == 2 * 5);  // a delta per device and reason
+
+    auto r2 = readings(src);
+    const auto closing = agg.close(nullptr, t0 + 130s, &r2);  // no engine scrape, the GPU read still gives deltas
+    REQUIRE(closing.has_value());
+    REQUIRE_FALSE(rows_for(closing->rows, "nvidia.throttle_time").empty());
+}
+
 TEST_CASE("without a field table the aggregator behaves exactly as before") {
     const auto aliases = gitm::AliasTable::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "vllm_aliases.json");
     gitm::WindowAggregator agg(aliases, "host", 3s, 1s);  // no GPU fields

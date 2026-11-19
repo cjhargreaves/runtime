@@ -11,6 +11,13 @@ namespace gitm {
 
 const char* engine_name(Engine engine) { return engine == Engine::Vllm ? "vllm" : "sglang"; }
 
+std::string attach_announcement(const std::string& host_name, const Attachment& attachment) {
+    return nlohmann::json{{"host_name", host_name},
+                          {"engine", engine_name(attachment.engine)},
+                          {"metrics_url", attachment.url}}
+        .dump();
+}
+
 std::optional<Engine> identify_engine(std::string_view body) {
     bool vllm = false;
     bool sglang = false;

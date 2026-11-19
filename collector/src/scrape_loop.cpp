@@ -1,6 +1,5 @@
 #include "scrape_loop.h"
 
-#include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -13,6 +12,8 @@ namespace gitm {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+const std::vector<Sample> kNoSamples;  // a gpu-only tick's engine samples
 
 std::uint64_t micros_since(Clock::time_point t0) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
@@ -56,6 +57,9 @@ void ScrapeLoop::stop() {
 }
 
 bool ScrapeLoop::enqueue(Batch batch) {
+    // Every closing batch passes here (boundary, reset, pause, stop), so each window takes the cost of
+    // the ticks since the previous one closed.
+    if (batch.closed_at && self_cost_) batch.self_cost = self_cost_->take_window();
     const auto rows = batch.rows.size();
     {
         std::lock_guard<std::mutex> lock(queue_mu_);
@@ -93,11 +97,43 @@ void ScrapeLoop::scrape_thread() {
     refresh_version();
 
     std::optional<SelfCost> self_cost;
-    if (config_.self_cost)
-        self_cost.emplace(config_.host_name, static_cast<long>(::getpid()), config_.self_cost_interval,
-                          [](const std::string& line) { std::fprintf(stderr, "collector: self-cost %s\n", line.c_str()); });
+    if (config_.self_cost) self_cost.emplace();
+    self_cost_ = self_cost ? &*self_cost : nullptr;
     auto ms_since = [](Clock::time_point t) {
         return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+    };
+
+    // One GPU poll: the readings, or null when it failed (counted, logged once per outage, and the source
+    // asked to reconnect now and then). Null too when there is no GPU source.
+    const auto read_gpu = [&](TickCost& cost) -> const std::vector<GpuReading>* {
+        if (!gpu_) return nullptr;
+        const auto tg = Clock::now();
+        const std::vector<GpuReading>* gpu = nullptr;
+        if (gpu_->read(gpu_readings)) {
+            gpu = &gpu_readings;
+            if (gpu_failing) std::fprintf(stderr, "collector: GPU reads recovered\n");
+            gpu_failing = false;
+            gpu_reconnect_logged = false;
+        } else {
+            ++stats_.gpu_read_failures;
+            if (!gpu_failing) std::fprintf(stderr, "collector: GPU read failed: %s\n", gpu_->last_error().c_str());
+            gpu_failing = true;
+            // The host engine behind the source may have restarted: ask it to reconnect and
+            // restore its watches, not on every tick, so a host engine that is down costs little.
+            if (tg >= next_gpu_reconnect) {
+                next_gpu_reconnect = tg + config_.gpu_reconnect_interval;
+                if (gpu_->reconnect()) {
+                    std::fprintf(stderr, "collector: GPU source reconnected\n");
+                } else if (!gpu_reconnect_logged) {
+                    gpu_reconnect_logged = true;
+                    std::fprintf(stderr, "collector: GPU reconnect failed (retrying every %lld s): %s\n",
+                                 static_cast<long long>(config_.gpu_reconnect_interval.count() / 1000),
+                                 gpu_->last_error().c_str());
+                }
+            }
+        }
+        cost.gpu_poll_ms = ms_since(tg);
+        return gpu;
     };
 
     const auto wall = [this] { return config_.wall_clock ? config_.wall_clock() : std::chrono::system_clock::now(); };
@@ -134,15 +170,49 @@ void ScrapeLoop::scrape_thread() {
         prev_steady = t0;
         prev_wall = wall_now;
         TickCost cost;
-        const auto dropped_before = stats_.batches_dropped.load();
-        const bool fetched = fetcher_->fetch(body);
-        cost.prom_scrape_ms = ms_since(t0);
-        if (!fetched) {
+        // Feeds one good tick to the aggregator and queues what it returns.
+        const auto aggregate = [&](const std::vector<Sample>& samples, const std::vector<GpuReading>* gpu) {
+            const auto ta = Clock::now();
+            // The clock can step during the fetch or the GPU read; check again so that scrape
+            // cannot close a window across the jump with deltas.
+            const auto wall_scrape = wall();
+            const auto steady_scrape = Clock::now();
+            if (check_clock(wall_now, t0, wall_scrape, steady_scrape)) {
+                prev_steady = steady_scrape;  // the jump is dealt with; the next tick must not count it again
+                prev_wall = wall_scrape;
+            }
+            const auto resets_before = aggregator.resets_detected();
+            auto batches = aggregator.on_scrape(samples, wall_scrape, gpu);
+            if (aggregator.resets_detected() != resets_before) {
+                ++stats_.counter_resets_detected;
+                std::fprintf(stderr,
+                             "collector: a counter went down (the engine or a GPU restarted); closed the open "
+                             "window at its last good tick, with its deltas up to it\n");
+            }
+            cost.merge_ms += ms_since(ta);
+            const auto te = Clock::now();
+            for (auto& batch : batches)
+                if (!enqueue(std::move(batch))) aggregator.note_dropped_batch();
+            cost.emit_ms = ms_since(te);
+        };
+
+        if (!fetcher_) {
+            // No engine (--mode gpu-only): the GPU read takes the scrape's place and drives the windows,
+            // and a failed read is the tick's failure.
+            if (const auto* gpu = read_gpu(cost)) {
+                aggregate(kNoSamples, gpu);
+            } else {
+                ++stats_.scrape_failures;
+                aggregator.note_scrape_failure();
+            }
+        } else if (!fetcher_->fetch(body)) {
+            cost.prom_scrape_ms = ms_since(t0);
             ++stats_.scrape_failures;
             aggregator.note_scrape_failure();
             if (!failing) std::fprintf(stderr, "collector: scrape failed: %s\n", fetcher_->last_error().c_str());
             failing = true;
         } else {
+            cost.prom_scrape_ms = ms_since(t0);
             if (failing) {
                 std::fprintf(stderr, "collector: scrape recovered\n");
                 refresh_version();
@@ -156,56 +226,7 @@ void ScrapeLoop::scrape_thread() {
                 ++stats_.scrape_failures;  // a 200 with no samples is the wrong endpoint, not an idle server
                 aggregator.note_scrape_failure();
             } else {
-                const std::vector<GpuReading>* gpu = nullptr;
-                if (gpu_) {
-                    const auto tg = Clock::now();
-                    if (gpu_->read(gpu_readings)) {
-                        gpu = &gpu_readings;
-                        if (gpu_failing) std::fprintf(stderr, "collector: GPU reads recovered\n");
-                        gpu_failing = false;
-                        gpu_reconnect_logged = false;
-                    } else {
-                        ++stats_.gpu_read_failures;
-                        if (!gpu_failing) std::fprintf(stderr, "collector: GPU read failed: %s\n", gpu_->last_error().c_str());
-                        gpu_failing = true;
-                        // The host engine behind the source may have restarted: ask it to reconnect and
-                        // restore its watches, not on every tick, so a host engine that is down costs little.
-                        if (tg >= next_gpu_reconnect) {
-                            next_gpu_reconnect = tg + config_.gpu_reconnect_interval;
-                            if (gpu_->reconnect()) {
-                                std::fprintf(stderr, "collector: GPU source reconnected\n");
-                            } else if (!gpu_reconnect_logged) {
-                                gpu_reconnect_logged = true;
-                                std::fprintf(stderr, "collector: GPU reconnect failed (retrying every %lld s): %s\n",
-                                             static_cast<long long>(config_.gpu_reconnect_interval.count() / 1000),
-                                             gpu_->last_error().c_str());
-                            }
-                        }
-                    }
-                    cost.gpu_poll_ms = ms_since(tg);
-                }
-                const auto ta = Clock::now();
-                // The clock can step during the fetch or the GPU read; check again so that scrape
-                // cannot close a window across the jump with deltas.
-                const auto wall_scrape = wall();
-                const auto steady_scrape = Clock::now();
-                if (check_clock(wall_now, t0, wall_scrape, steady_scrape)) {
-                    prev_steady = steady_scrape;  // the jump is dealt with; the next tick must not count it again
-                    prev_wall = wall_scrape;
-                }
-                const auto resets_before = aggregator.resets_detected();
-                auto batches = aggregator.on_scrape(parsed.samples, wall_scrape, gpu);
-                if (aggregator.resets_detected() != resets_before) {
-                    ++stats_.counter_resets_detected;
-                    std::fprintf(stderr,
-                                 "collector: a counter went down (the engine or a GPU restarted); closed the open "
-                                 "window at its last good tick, with its deltas up to it\n");
-                }
-                cost.merge_ms += ms_since(ta);
-                const auto te = Clock::now();
-                for (auto& batch : batches)
-                    if (!enqueue(std::move(batch))) aggregator.note_dropped_batch();
-                cost.emit_ms = ms_since(te);
+                aggregate(parsed.samples, read_gpu(cost));
             }
         }
         ++stats_.ticks;
@@ -215,7 +236,6 @@ void ScrapeLoop::scrape_thread() {
         if (self_cost) {
             cost.tick_ms = static_cast<double>(us) / 1000.0;
             cost.backlog_rows = queued_rows_.load();
-            cost.dropped = stats_.batches_dropped.load() - dropped_before;
             self_cost->record(cost, Clock::now());
         }
 
@@ -233,12 +253,13 @@ void ScrapeLoop::scrape_thread() {
         if (stop_cv_.wait_until(lock, next, [this] { return stop_; })) break;
     }
 
-    // Close the open window, using one last scrape if the endpoint still answers.
+    // Close the open window, using one last scrape if the endpoint still answers (with no engine, the
+    // GPU read alone gives the closing deltas).
     std::optional<Batch> closing;
     const auto last_wall = prev_wall;
     const auto last_steady = prev_steady.value_or(Clock::now());
     const std::vector<GpuReading>* final_gpu = gpu_ && gpu_->read(gpu_readings) ? &gpu_readings : nullptr;
-    const bool fetched = fetcher_->fetch(body);
+    const bool fetched = fetcher_ && fetcher_->fetch(body);
     // Stamped after the final reads, so the window's end covers what its last counters include.
     const auto now = wall();
     if (prev_steady) check_clock(last_wall, last_steady, now, Clock::now());
@@ -249,7 +270,7 @@ void ScrapeLoop::scrape_thread() {
         closing = aggregator.close(nullptr, now, final_gpu);
     }
     if (closing) enqueue(std::move(*closing));
-    if (self_cost) self_cost_summary_ = self_cost->summary(Clock::now());
+    self_cost_ = nullptr;
 }
 
 // Closing batches that failed to write wait here, oldest first, and are retried before every new
@@ -323,7 +344,7 @@ bool ScrapeLoop::try_write(Batch& batch, WriterState& w) {
                 if (batch.coverage) batch.coverage->batches_dropped += it->second;
                 w.lost.erase(it);
             }
-            w.db->close_window(id, *batch.closed_at, batch.coverage);
+            w.db->close_window(id, *batch.closed_at, batch.coverage, batch.self_cost);
             w.ids.erase(batch.window_seq);
             w.uncertain.erase(batch.window_seq);
         }

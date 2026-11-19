@@ -59,3 +59,9 @@ TEST_CASE("a version probe against a dead endpoint returns empty and says why fo
                 .empty());
     REQUIRE(note.find("/version") != std::string::npos);
 }
+
+TEST_CASE("the loop mode announces its host label, engine and URL as one JSON line") {
+    const gitm::Attachment a{"http://localhost:8000/metrics", Engine::Vllm};
+    REQUIRE(gitm::attach_announcement("h200-node", a) ==
+            R"({"engine":"vllm","host_name":"h200-node","metrics_url":"http://localhost:8000/metrics"})");
+}

@@ -120,20 +120,38 @@ std::string Database::open_window(std::string_view host_name, TimePoint start, T
 }
 
 void Database::close_window(const std::string& window_id, TimePoint actual_end,
-                            const std::optional<WindowCoverage>& coverage) {
-    if (!coverage) {
-        exec(conn_.get(), session_, "UPDATE windows SET window_end = to_timestamp($2::float8) WHERE window_id = $1::uuid",
-             {window_id, epoch_seconds(actual_end)}, PGRES_COMMAND_OK);
-        return;
+                            const std::optional<WindowCoverage>& coverage,
+                            const std::optional<WindowSelfCost>& self_cost) {
+    std::string sql = "UPDATE windows SET window_end = to_timestamp($2::float8)";
+    Params params{window_id, epoch_seconds(actual_end)};
+    const auto set = [&](const char* column, const char* type, std::string value) {
+        params.emplace_back(std::move(value));
+        sql += std::string(", ") + column + " = $" + std::to_string(params.size()) + "::" + type;
+    };
+    if (coverage) {
+        set("ticks_expected", "int", std::to_string(coverage->ticks_expected));
+        set("ticks_taken", "int", std::to_string(coverage->ticks_taken));
+        set("ticks_skipped", "int", std::to_string(coverage->ticks_skipped));
+        set("scrape_failures", "int", std::to_string(coverage->scrape_failures));
+        set("batches_dropped", "int", std::to_string(coverage->batches_dropped));
     }
-    exec(conn_.get(), session_,
-         "UPDATE windows SET window_end = to_timestamp($2::float8), ticks_expected = $3::int, "
-         "ticks_taken = $4::int, ticks_skipped = $5::int, scrape_failures = $6::int, batches_dropped = $7::int "
-         "WHERE window_id = $1::uuid",
-         {window_id, epoch_seconds(actual_end), std::to_string(coverage->ticks_expected),
-          std::to_string(coverage->ticks_taken), std::to_string(coverage->ticks_skipped),
-          std::to_string(coverage->scrape_failures), std::to_string(coverage->batches_dropped)},
-         PGRES_COMMAND_OK);
+    if (self_cost) {
+        const auto& c = *self_cost;
+        set("self_cpu_percent_mean", "float8", number(c.cpu_percent_mean));
+        set("self_cpu_percent_max", "float8", number(c.cpu_percent_max));
+        set("self_rss_bytes_last", "bigint", std::to_string(c.rss_bytes_last));
+        set("self_rss_bytes_max", "bigint", std::to_string(c.rss_bytes_max));
+        set("self_threads_last", "int", std::to_string(c.threads_last));
+        set("self_threads_max", "int", std::to_string(c.threads_max));
+        set("self_tick_ms_mean", "float8", number(c.tick_ms_mean));
+        set("self_tick_ms_max", "float8", number(c.tick_ms_max));
+        set("self_prom_scrape_ms_mean", "float8", number(c.prom_scrape_ms_mean));
+        set("self_gpu_poll_ms_mean", "float8", number(c.gpu_poll_ms_mean));
+        set("self_merge_ms_mean", "float8", number(c.merge_ms_mean));
+        set("self_emit_ms_mean", "float8", number(c.emit_ms_mean));
+        set("self_backlog_rows_max", "bigint", std::to_string(c.backlog_rows_max));
+    }
+    exec(conn_.get(), session_, sql + " WHERE window_id = $1::uuid", params, PGRES_COMMAND_OK);
 }
 
 std::size_t Database::close_stale_windows(std::string_view host_name, const std::vector<std::string>& exclude) {

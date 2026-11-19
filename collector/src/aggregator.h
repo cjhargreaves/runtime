@@ -28,6 +28,7 @@ struct Batch {
     std::optional<TimePoint> closed_at;  // set on the batch that ends the window
     std::optional<WindowCoverage> coverage;  // set together with closed_at
     std::optional<WindowSource> source;  // on every batch of a window: what the writer stores when it opens the row
+    std::optional<WindowSelfCost> self_cost;  // on the closing batch: the collector's own cost over the window
     std::vector<MetricRow> rows;
 };
 

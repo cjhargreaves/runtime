@@ -56,10 +56,11 @@ public:
     // `source` says where the window's telemetry came from; its empty fields are stored as NULL.
     std::string open_window(std::string_view host_name, TimePoint start, TimePoint planned_end,
                             const std::optional<WindowSource>& source = std::nullopt);
-    // Records the actual end and, when given, the window's coverage counts. Both are set
-    // only here: an open window has NULL coverage rather than a misleading zero.
+    // Records the actual end and, when given, the window's coverage counts and the collector's own
+    // cost over it. They are set only here: an open window has NULL rather than a misleading zero.
     void close_window(const std::string& window_id, TimePoint actual_end,
-                      const std::optional<WindowCoverage>& coverage = std::nullopt);
+                      const std::optional<WindowCoverage>& coverage = std::nullopt,
+                      const std::optional<WindowSelfCost>& self_cost = std::nullopt);
 
     // Closes the windows an earlier collector process left open for this host: the ones whose
     // coverage is still NULL. Their end becomes the newest sample they received, capped at the

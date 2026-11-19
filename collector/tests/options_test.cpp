@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdlib>
+#include <filesystem>
 
 #include "options.h"
 
@@ -25,7 +26,8 @@ TEST_CASE("only a database is required; --url and the rest default") {
     REQUIRE(o->window == 120s);
     REQUIRE(o->fetch_timeout == 4000ms);  // 4 x tick
     REQUIRE(o->max_queue == 1024);
-    REQUIRE(o->stats_interval == 0s);
+    REQUIRE(o->stats_interval == 60s);
+    REQUIRE(parse({"--url", "u", "--db", "d", "--stats-interval-s", "0"}, error)->stats_interval == 0s);
 }
 
 TEST_CASE("every setting can be overridden") {
@@ -41,6 +43,14 @@ TEST_CASE("every setting can be overridden") {
     REQUIRE(o->fetch_timeout == 900ms);
     REQUIRE(o->max_queue == 8);
     REQUIRE(o->stats_interval == 10s);
+}
+
+TEST_CASE("the window can be given in milliseconds, below one second") {
+    std::string error;
+    const auto o = parse({"--url", "u", "--db", "d", "--tick-ms", "250", "--window-ms", "500"}, error);
+    REQUIRE(o.has_value());
+    REQUIRE(o->window == 500ms);
+    REQUIRE(parse({"--url", "u", "--db", "d", "--window-s", "2"}, error)->window == 2000ms);
 }
 
 TEST_CASE("the default scrape timeout is capped at 10 s") {
@@ -63,6 +73,16 @@ TEST_CASE("the database falls back to the environment, and --db wins over it") {
     REQUIRE(parse({"--url", "u", "--db", "postgresql://flag"}, error, "postgresql://env")->db_url == "postgresql://flag");
 }
 
+TEST_CASE("the defaults need no flags: local gitm database, tables beside the binary") {
+    REQUIRE(std::string(gitm::kDefaultDbUrl) == "host=/var/run/postgresql dbname=gitm");
+    const auto path = std::filesystem::path(gitm::default_data_file("vllm_aliases.json"));
+    REQUIRE(path.filename() == "vllm_aliases.json");
+    REQUIRE(path.parent_path().filename() == "data");
+    REQUIRE(path.parent_path().parent_path() == std::filesystem::path(gitm::executable_dir()));
+    // The build copies data/ next to the test binary too, so the default path is a real file.
+    REQUIRE(std::filesystem::exists(path));
+}
+
 TEST_CASE("bad input is rejected with a message") {
     std::string error;
     REQUIRE_FALSE(parse({"--url", "u"}, error).has_value());
@@ -82,6 +102,12 @@ TEST_CASE("bad input is rejected with a message") {
 
     REQUIRE_FALSE(parse({"--url", "u", "--db", "d", "--window-s", "1", "--tick-ms", "5000"}, error).has_value());
     REQUIRE(error.find("at least one tick") != std::string::npos);
+
+    REQUIRE_FALSE(parse({"--url", "u", "--db", "d", "--window-ms", "500"}, error).has_value());
+    REQUIRE(error.find("at least one tick") != std::string::npos);
+
+    REQUIRE_FALSE(parse({"--url", "u", "--db", "d", "--window-s", "2", "--window-ms", "500"}, error).has_value());
+    REQUIRE(error == "--window-s and --window-ms are the same setting; pass one");
 }
 
 TEST_CASE("--help short-circuits the other checks") {
@@ -111,6 +137,32 @@ TEST_CASE("the GPU source defaults to none, accepts fake, and gates dcgm on the 
     REQUIRE(error.find("unknown --gpu-source") != std::string::npos);
 }
 
+TEST_CASE("the mode defaults to default and accepts loop and gpu-only") {
+    std::string error;
+    REQUIRE(parse({"--db", "d"}, error)->mode == "default");
+    REQUIRE(parse({"--db", "d", "--mode", "loop"}, error)->mode == "loop");
+    REQUIRE(parse({"--db", "d", "--mode", "gpu-only", "--gpu-source", "fake"}, error)->mode == "gpu-only");
+
+    REQUIRE_FALSE(parse({"--db", "d", "--mode", "gpu"}, error).has_value());
+    REQUIRE(error.find("unknown --mode") != std::string::npos);
+}
+
+TEST_CASE("gpu-only needs a GPU source, and ignores the engine flags with a note") {
+    std::string error;
+    REQUIRE_FALSE(parse({"--db", "d", "--mode", "gpu-only"}, error).has_value());
+    REQUIRE(error.find("--gpu-source fake or dcgm") != std::string::npos);
+
+    const auto o = parse({"--db", "d", "--mode", "gpu-only", "--gpu-source", "fake", "--url", "u", "--aliases",
+                          "/a.json"}, error);
+    REQUIRE(o.has_value());
+    REQUIRE(o->url.empty());
+    REQUIRE(o->aliases_path.empty());
+    REQUIRE(o->ignored == std::vector<std::string>{"--url", "--aliases"});
+
+    REQUIRE(parse({"--db", "d", "--mode", "gpu-only", "--gpu-source", "fake"}, error)->ignored.empty());
+    REQUIRE(parse({"--db", "d", "--url", "u"}, error)->ignored.empty());  // the other modes use them
+}
+
 TEST_CASE("the DCGM host defaults to localhost and can point at another hostengine") {
     std::string error;
     REQUIRE(parse({"--url", "u", "--db", "d"}, error)->dcgm_host == "localhost");
@@ -118,17 +170,10 @@ TEST_CASE("the DCGM host defaults to localhost and can point at another hostengi
             "host.docker.internal:5555");
 }
 
-TEST_CASE("the self-cost interval defaults to 10 s, and 0 turns the periodic lines off") {
+TEST_CASE("self-cost goes to the windows table, so it has no log interval flag") {
     std::string error;
-    REQUIRE(parse({"--url", "u", "--db", "d"}, error)->self_cost_interval == 10s);
-    REQUIRE(parse({"--url", "u", "--db", "d", "--self-cost-interval-s", "30"}, error)->self_cost_interval == 30s);
-
-    const auto off = parse({"--url", "u", "--db", "d", "--self-cost-interval-s", "0"}, error);
-    REQUIRE(off.has_value());
-    REQUIRE(off->self_cost_interval == 0s);
-
-    REQUIRE_FALSE(parse({"--url", "u", "--db", "d", "--self-cost-interval-s", "soon"}, error).has_value());
-    REQUIRE(error.find("--self-cost-interval-s") != std::string::npos);
+    REQUIRE_FALSE(parse({"--url", "u", "--db", "d", "--self-cost-interval-s", "10"}, error).has_value());
+    REQUIRE(error == "unknown option --self-cost-interval-s");
 }
 
 TEST_CASE("the connect timeout defaults to 5 s and keeps an operator's value") {

@@ -54,11 +54,20 @@ if(GITM_WITH_DCGM)
 endif()
 
 add_executable(gitm-collector src/main.cpp)
-target_compile_definitions(gitm-collector PRIVATE
-    COLLECTOR_VLLM_ALIASES="${CMAKE_CURRENT_SOURCE_DIR}/data/vllm_aliases.json"
-    COLLECTOR_SGLANG_ALIASES="${CMAKE_CURRENT_SOURCE_DIR}/data/sglang_aliases.json"
-    COLLECTOR_DEFAULT_GPU_FIELDS="${CMAKE_CURRENT_SOURCE_DIR}/data/dcgm_fields.json")
 target_link_libraries(gitm-collector PRIVATE collector_core CURL::libcurl PostgreSQL::PostgreSQL)
+
+# The alias and field tables are found at <binary dir>/data, so a table edit is a file copy and a
+# restart, not a rebuild. Copy them next to the binary on every build.
+add_custom_command(TARGET gitm-collector POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/data $<TARGET_FILE_DIR:gitm-collector>/data)
+
+# Shared libraries that are not on the host (libdcgm, libpq) are looked up in <binary dir>/lib, so the
+# binary needs no LD_LIBRARY_PATH. DT_RPATH rather than RUNPATH: it also applies to those libraries' own
+# dependencies.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_target_properties(gitm-collector PROPERTIES BUILD_RPATH "$ORIGIN/lib" INSTALL_RPATH "$ORIGIN/lib")
+    target_link_options(gitm-collector PRIVATE LINKER:--disable-new-dtags)
+endif()
 
 enable_testing()
 add_executable(collector_tests tests/smoke_test.cpp tests/alias_table_test.cpp tests/prometheus_parser_test.cpp
@@ -69,6 +78,8 @@ target_compile_definitions(collector_tests PRIVATE
     COLLECTOR_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
     COLLECTOR_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_link_libraries(collector_tests PRIVATE collector_core Catch2::Catch2WithMain CURL::libcurl PostgreSQL::PostgreSQL)
+add_custom_command(TARGET collector_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/data $<TARGET_FILE_DIR:collector_tests>/data)
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 include(Catch)
 catch_discover_tests(collector_tests)

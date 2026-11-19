@@ -42,6 +42,9 @@ public:
     // name that two entries both claim.
     static AliasTable load(const std::filesystem::path& file);
 
+    // No entries and no engine, for a run with no engine (--mode gpu-only): windows carry GPU rows only.
+    static AliasTable none() { return AliasTable{}; }
+
     // nullopt means "no known family": the caller keeps it as vllm.unmapped.<raw>.
     std::optional<Match> resolve(std::string_view sample_name) const;
 
