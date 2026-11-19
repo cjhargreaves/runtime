@@ -244,6 +244,12 @@ def summarize_requests(
     Goodput is SLO-meeting requests per second over the observed window
     (first arrival → last completion). Without those bounds the rate has no
     denominator, so it is reported as ``None`` rather than divided by a guess.
+
+    This ``goodput_rps`` is not :func:`gitm.optimizer.goodput.goodput_verdict`.
+    It uses the placeholder limits unless the caller passes its own, it can
+    pass a request that reported a first token but never finished, and its
+    window includes the drain. ``gitm ingest`` still keeps or reverts on it
+    (``gitm.optimizer.harness_results``), so the two can disagree on one run.
     """
     ttfts = [t for t in (r.ttft_s for r in records) if t is not None]
     tpots = [t for t in (r.tpot_s for r in records) if t is not None]
