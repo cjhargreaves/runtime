@@ -1,0 +1,42 @@
+{
+  "source": "ENG-105 reference configuration (slot 1), job 416, from docs/eng-105-measured-results.md on #261. #261 is unmerged, so these numbers are copied, not computed here. All rates are generated output tokens/s. The combined ceiling sums the larger compute/HBM floor of each step, so it is below both parts and binds on neither alone. engine_iteration is the sum of vLLM's own iteration durations, not ENG-95's engine_decode rate. vLLM 0.31.0. The config sets chunked prefill, prefix caching and fcfs explicitly; they are vLLM's defaults, so it hashes the same as the ENG-95 series, and these ceilings attach to it with --ceilings.",
+  "chip": "NVIDIA H200",
+  "gpu_count": 8,
+  "driver_version": null,
+  "runtime_version": null,
+  "ceiling_method": "ENG-105 per-step max of compute/HBM floors, summed over the run (#261, kimi_run_comparison.aggregate_steps)",
+  "config": {
+    "model": "moonshotai/Kimi-K2.6",
+    "revision": "7eb5002f6aadc958aed6a9177b7ed26bb94011bb",
+    "engine": "vllm",
+    "engine_kwargs": {
+      "tensor_parallel_size": 8,
+      "trust_remote_code": true,
+      "gpu_memory_utilization": 0.92,
+      "max_model_len": 65536,
+      "disable_log_stats": false,
+      "enable_chunked_prefill": true,
+      "enable_prefix_caching": true,
+      "scheduling_policy": "fcfs",
+      "max_num_seqs": 256,
+      "max_num_batched_tokens": 8192
+    },
+    "traffic": "mooncake conversation trace, first 256 usable requests"
+  },
+  "runs": [
+    {
+      "run_id": "h200-job-416",
+      "measured_at": null,
+      "phases": [
+        {
+          "phase": "combined",
+          "compute_tok_s": 2505.45,
+          "hbm_tok_s": 2483.11,
+          "ceiling_tok_s": 1481.97,
+          "binding": "mixed",
+          "measured": {"engine_iteration": 417.91}
+        }
+      ]
+    }
+  ]
+}

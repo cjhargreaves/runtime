@@ -1,0 +1,35 @@
+{
+  "source": "Run log in docs/h200_k26_baseline.md on the eng-95-k26-baseline branch (#229), jobs 202 and 204-213. Those rows shorten the run IDs and omit dates, so run_id here is the job and the ID's suffix, and measured_at is null. Replace with the record.json files once they're reachable. No ceilings: ENG-104 derived none for this config.",
+  "chip": "NVIDIA H200",
+  "gpu_count": 8,
+  "driver_version": null,
+  "runtime_version": null,
+  "config": {
+    "model": "moonshotai/Kimi-K2.6",
+    "hf_revision": "7eb5002f6aadc958aed6a9177b7ed26bb94011bb",
+    "engine": "vllm",
+    "engine_kwargs": {
+      "tensor_parallel_size": 8,
+      "trust_remote_code": true,
+      "gpu_memory_utilization": 0.92,
+      "max_num_batched_tokens": 8192,
+      "max_num_seqs": 256,
+      "max_model_len": 65536,
+      "disable_log_stats": false
+    },
+    "traffic": "mooncake conversation trace, first 256 usable requests"
+  },
+  "runs": [
+    {"run_id": "h200-job-202-0a66", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.37}}]},
+    {"run_id": "h200-job-204-2b25", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.60}}]},
+    {"run_id": "h200-job-205-f0c3", "phases": [{"phase": "combined", "measured": {"engine_decode": 435.23}}]},
+    {"run_id": "h200-job-206-9407", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.67}}]},
+    {"run_id": "h200-job-207-7aeb", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.82}}]},
+    {"run_id": "h200-job-208-aab2", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.02}}]},
+    {"run_id": "h200-job-209-a597", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.82}}]},
+    {"run_id": "h200-job-210-2c6b", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.40}}]},
+    {"run_id": "h200-job-211-8d11", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.87}}]},
+    {"run_id": "h200-job-212-7624", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.58}}]},
+    {"run_id": "h200-job-213-53aa", "phases": [{"phase": "combined", "measured": {"engine_decode": 434.53}}]}
+  ]
+}

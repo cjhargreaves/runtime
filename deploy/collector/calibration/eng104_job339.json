@@ -1,0 +1,40 @@
+{
+  "source": "ENG-104 job 339 review note (Nov 3 correction) and Andrew's review, Nov 5. Ishaan's code is unmerged, so these numbers are copied, not computed here. Conditional on vendor peaks, streamed weights and uniform routing.",
+  "chip": "NVIDIA H200",
+  "gpu_count": 8,
+  "driver_version": null,
+  "runtime_version": null,
+  "ceiling_method": "ENG-104 job 339, Nov 3 attention-path correction, review note 3af24ab0ba72",
+  "config": {
+    "model": "moonshotai/Kimi-K2.6",
+    "hf_revision": "7eb5002f6aadc958aed6a9177b7ed26bb94011bb",
+    "engine": "vllm",
+    "engine_version": "0.31.0",
+    "engine_kwargs": {
+      "tensor_parallel_size": 8,
+      "max_num_seqs": 1,
+      "max_num_batched_tokens": 4096
+    },
+    "traffic": "sequential 512-token prompts, 32 output tokens"
+  },
+  "runs": [
+    {
+      "run_id": "h200-job-339",
+      "measured_at": null,
+      "phases": [
+        {
+          "phase": "prefill",
+          "compute_tok_s": 100857.18,
+          "hbm_tok_s": 31992.97,
+          "measured": {"step_span": 4122, "activity_union": 4299.15, "non_comm": 11833}
+        },
+        {
+          "phase": "decode",
+          "compute_tok_s": 95212.64,
+          "hbm_tok_s": 791.17,
+          "measured": {"step_span": 107, "activity_union": 131.43, "non_comm": 168}
+        }
+      ]
+    }
+  ]
+}
