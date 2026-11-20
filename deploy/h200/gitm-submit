@@ -119,7 +119,14 @@ def errors(out: dict) -> list[str]:
 # --------------------------------------------------------------------------
 
 def build_script(args) -> str:
-    install = f'pip install -q "gitm-labs[nvidia] @ {GITM_REPO_URL}/archive/{args.gitm_ref}.tar.gz"'
+    if args.gitm_ref:
+        install = f'pip install -q "gitm-labs[nvidia] @ {GITM_REPO_URL}/archive/{args.gitm_ref}.tar.gz"'
+    else:
+        # Default: use the gitm baked into the image — no GitHub fetch. The repo is
+        # private, so an unauthenticated archive pull 404s (ENG-193); only fetch when
+        # a ref is explicitly passed.
+        install = ('python3 -c "import gitm" 2>/dev/null || '
+                   '{ echo "gitm-submit: no gitm baked in image and no --gitm-ref given" >&2; exit 1; }')
     if args.command:
         body = f"{install}\ncd /out\n{shlex.join(args.command)}\n"
     else:
@@ -297,7 +304,7 @@ def main() -> int:
     s.add_argument("--vllm-args", help='extra vllm serve args, e.g. "--max-model-len 65536"')
     s.add_argument("--capture-args", help='extra gitm capture args, e.g. "--requests 1024"')
     s.add_argument("--image", help="container image (default: the cluster's pre-loaded vLLM image)")
-    s.add_argument("--gitm-ref", default="main", help="branch/tag/sha of GitM-Labs/runtime")
+    s.add_argument("--gitm-ref", default=None, help="branch/tag/sha of GitM-Labs/runtime to pip-install at job start; default: use the gitm baked into the image (no GitHub fetch)")
     s.add_argument("--env", action="append", metavar="KEY=VALUE")
     s.add_argument("--node", help="pin to one node, e.g. gitmachine-2")
     s.add_argument("--partition", default="gpu")

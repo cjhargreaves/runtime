@@ -286,7 +286,14 @@ def build_script(args, cfg: dict[str, str]) -> str:
             sys.exit(f"gitm-job: {k} is managed for you (every job gets all 8 GPUs)")
         extra_env.append(f"export {k}={shlex.quote(v)}")
 
-    install = f'pip install -q "gitm-labs[nvidia] @ {GITM_REPO_URL}/archive/{args.gitm_ref}.tar.gz"'
+    if args.gitm_ref:
+        install = f'pip install -q "gitm-labs[nvidia] @ {GITM_REPO_URL}/archive/{args.gitm_ref}.tar.gz"'
+    else:
+        # Default: use the gitm baked into the image — no GitHub fetch. The repo is
+        # private, so an unauthenticated archive pull 404s (ENG-193); only fetch when
+        # a ref is explicitly passed.
+        install = ('python3 -c "import gitm" 2>/dev/null || '
+                   '{ echo "gitm-job: no gitm baked in image and no --gitm-ref given" >&2; exit 1; }')
     if args.command:
         body = f"{install}\ncd /out\n{shlex.join(args.command)}\n"
     else:
@@ -880,7 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--model", required=True, help="Hugging Face model id, e.g. moonshotai/Kimi-K2.6")
     s.add_argument("--image", help="container image: org/img:tag, registry#org/img:tag, or a .sqsh file "
                                    "(default from /etc/gitm-gpu/config)")
-    s.add_argument("--gitm-ref", default="main", help="branch/tag/sha of GitM-Labs/runtime to install")
+    s.add_argument("--gitm-ref", default=None, help="branch/tag/sha of GitM-Labs/runtime to pip-install at job start; default: use the gitm baked into the image (no GitHub fetch)")
     s.add_argument("--max-hours", type=float, default=12, help="hard runtime limit (default 12)")
     s.add_argument("--node", help="pin to one node, e.g. gitmachine-2; default: first free")
     s.add_argument("--env", action="append", metavar="KEY=VALUE", help="extra env var (repeatable)")
