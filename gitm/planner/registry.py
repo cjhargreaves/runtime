@@ -95,6 +95,24 @@ def spec_from_hf_config(cfg: dict[str, Any], *, name: str | None = None):
     return _dense(cfg, name=name)
 
 
+def weights_per_rank(spec, sharding: ShardingConfig) -> float:
+    """Resident weight bytes on one rank, from whichever family model ``spec`` is."""
+    from gitm.planner.glm_graph import GlmMoeDsaModelSpec
+    from gitm.planner.glm_graph import model_weight_bytes as glm_weights
+    from gitm.planner.hybrid_graph import HybridMoEModelSpec
+    from gitm.planner.hybrid_graph import model_weight_bytes as hybrid_weights
+    from gitm.planner.moe_graph import model_weight_bytes as moe_weights
+    from gitm.planner.roofline import SparseMoEModelSpec
+
+    if isinstance(spec, GlmMoeDsaModelSpec):
+        return glm_weights(spec, sharding)
+    if isinstance(spec, HybridMoEModelSpec):
+        return hybrid_weights(spec, sharding)
+    if isinstance(spec, SparseMoEModelSpec):
+        return moe_weights(spec, sharding)
+    return spec.total_params * spec.w_bytes / max(1, sharding.tp)  # dense: every weight is TP-split
+
+
 def predict_for_config(
     cfg: dict[str, Any],
     hw: HardwareSpec | None = None,

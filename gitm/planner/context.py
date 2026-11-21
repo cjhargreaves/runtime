@@ -14,6 +14,7 @@ introspection is duck-typed so it survives vLLM version drift.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ from typing import Any
 from gitm.optimizer.metrics import HardwarePeak
 from gitm.optimizer.model_facts import ModelFacts, facts_from_config
 from gitm.optimizer.preconditions import GateContext
-from gitm.planner.roofline import HardwareSpec
+from gitm.planner.roofline import HardwareSpec, ShardingConfig
 
 # Dense fp16/bf16 tensor-core peaks (FLOP/s) and HBM bandwidth (bytes/s) by SKU
 # substring. Conservative vendor figures; used for HFU/MFU/MBU denominators
@@ -225,6 +226,20 @@ def _query_nvml() -> tuple[str | None, int | None]:
             pynvml.nvmlShutdown()
     except Exception:
         return None, None
+
+
+def _query_nvml_memory(num_gpus: int = 1) -> float | None:
+    """Total memory in bytes of the smallest of the run's GPUs, or ``None``.
+
+    The run's GPUs are the first ``num_gpus`` that ``CUDA_VISIBLE_DEVICES`` selects.
+
+    Read by the model filter's TP-down weight-fit check (ENG-225). Kept apart
+    from :func:`_query_nvml` so that tuple and its callers stay as they are.
+    """
+    from gitm.workloads import _nvml_memory_infos  # maps visible devices to NVML indices
+
+    infos = _nvml_memory_infos({"tensor_parallel_size": max(1, num_gpus)})
+    return float(min(i.total for i in infos)) if infos else None
 
 
 def _query_torch() -> tuple[str | None, int | None]:
@@ -454,7 +469,7 @@ def _engine_hf_config(engine: Any) -> dict[str, Any] | None:
 
 
 def _engine_launch(engine: Any) -> dict[str, Any]:
-    """The launch values the gate reads; each is ``None`` when it can't be read."""
+    """The launch's layout and memory budget; each is ``None`` when it can't be read."""
     if engine is None:
         return {}
     from gitm.tracer.vllm_stats import engine_config_value
@@ -463,7 +478,48 @@ def _engine_launch(engine: Any) -> dict[str, Any]:
         v = engine_config_value(engine, section, field)
         return v if isinstance(v, int | float) and not isinstance(v, bool) and v > 0 else None
 
-    return {"tensor_parallel_size": positive("parallel_config", "tensor_parallel_size")}
+    ep = engine_config_value(engine, "parallel_config", "enable_expert_parallel")
+    return {"tensor_parallel_size": positive("parallel_config", "tensor_parallel_size"),
+            "data_parallel_size": positive("parallel_config", "data_parallel_size"),
+            "pipeline_parallel_size": positive("parallel_config", "pipeline_parallel_size"),
+            "expert_parallel": ep if isinstance(ep, bool) else None,
+            "gpu_memory_utilization": positive("cache_config", "gpu_memory_utilization")}
+
+
+_HF_DTYPES = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}
+
+
+def _engine_weights_per_rank(engine: Any) -> Callable[[int, int, int], float | None] | None:
+    """Per-rank weight bytes for a layout, from the planner's model of this checkpoint.
+
+    ``None`` when the planner can't build a spec from the config; the function
+    returns ``None`` for a layout the planner rejects.
+    """
+    hf = _engine_hf_config(engine) if engine is not None else None
+    if hf is None:
+        return None
+    from gitm.planner.registry import spec_from_hf_config, text_config, weights_per_rank
+
+    # An unquantized checkpoint is served at the engine's dtype (--dtype), not the
+    # one it was saved in. A quantized one keeps its format.
+    launch = _HF_DTYPES.get(_engine_dtype(engine) or "")
+    if launch and not (hf.get("quantization_config") or text_config(hf).get("quantization_config")):
+        at = {"torch_dtype": launch, "dtype": launch}
+        hf = {**hf, **at}
+        if isinstance(hf.get("text_config"), dict):
+            hf["text_config"] = {**hf["text_config"], **at}
+    try:
+        spec = spec_from_hf_config(hf)
+    except (TypeError, ValueError, KeyError, NotImplementedError):
+        return None
+
+    def per_rank(tp: int, ep: int, dp: int) -> float | None:
+        try:
+            return weights_per_rank(spec, ShardingConfig(tp=tp, ep=ep, dp=dp))
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None
+
+    return per_rank
 
 
 def _engine_dtype(engine: Any) -> str | None:
@@ -582,6 +638,8 @@ def build_planner_context(
         num_gpus=n,
         has_collective=n > 1,
         has_interconnect=n > 1,  # refined later by NVLink/IB probe
+        hbm_bytes=_query_nvml_memory(n),
+        weights_per_rank=_engine_weights_per_rank(engine),
         **_engine_launch(engine),
         **asdict(facts),
     )

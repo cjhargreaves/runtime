@@ -27,8 +27,17 @@ class GateContext:
     num_kv_heads: int | None = None
     mtp_layers: int | None = None
     weight_format: str | None = None
-    #: The launch's tensor-parallel size, as the engine reports it.
+    #: The launch's layout and memory budget, as the engine reports them.
     tensor_parallel_size: int | None = None
+    data_parallel_size: int | None = None
+    pipeline_parallel_size: int | None = None
+    expert_parallel: bool | None = None
+    gpu_memory_utilization: float | None = None
+    #: Per-GPU memory in bytes, from NVML.
+    hbm_bytes: float | None = None
+    #: Resident weight bytes on one rank for a layout ``(tp, ep, dp)``, from the
+    #: planner's model of this checkpoint (``gitm.planner.registry``).
+    weights_per_rank: Callable[[int, int, int], float | None] | None = None
 
     @property
     def attention_kinds(self) -> frozenset[str] | None:
@@ -60,6 +69,43 @@ def _unmet(name: str, cond: Any, ctx: GateContext) -> str | None:
 
 def _show(v: Any) -> Any:
     return sorted(v) if isinstance(v, set | frozenset) else v
+
+
+#: Layout knobs, as the field of the launch layout each one sets.
+_LAYOUT_KNOBS = {"tensor_parallel_size": "tp", "data_parallel_size": "dp",
+                 "enable_expert_parallel": "ep"}
+
+
+def _layout_misfit(spec: InterventionSpec, ctx: GateContext) -> str | None:
+    """Why the candidate layout's weights don't fit vLLM's memory budget, or None.
+
+    The candidate is the launch layout with this lever's knob changed. Any input
+    that wasn't read makes it "can't tell", and so does a pipelined launch: PP
+    isn't in the planner's sharding model.
+    """
+    field = _LAYOUT_KNOBS.get(spec.knob)
+    launch = {"tp": ctx.tensor_parallel_size, "dp": ctx.data_parallel_size,
+              "ep": ctx.expert_parallel}
+    if (field is None or None in launch.values() or ctx.pipeline_parallel_size != 1
+            or ctx.weights_per_rank is None
+            or not ctx.hbm_bytes or not ctx.gpu_memory_utilization):
+        return None
+
+    def weights(lay: dict[str, Any]) -> float | None:
+        tp, dp = int(lay["tp"]), int(lay["dp"])
+        return ctx.weights_per_rank(tp, tp * dp if lay["ep"] else 1, dp)
+
+    budget = ctx.hbm_bytes * ctx.gpu_memory_utilization
+    # The launch runs, so its weights fit. If the planner says they don't, it is
+    # mispricing this checkpoint (a quantization or dtype it doesn't read): can't tell.
+    now = weights(launch)
+    if now is None or now > budget:
+        return None
+    need = weights({**launch, field: spec.value})
+    if need is None or need <= budget:
+        return None
+    return (f"weights don't fit at {spec.knob}={spec.value}: {need / 1e9:.0f} GB per GPU "
+            f"over a {budget / 1e9:.0f} GB budget")
 
 
 def applicable(spec: InterventionSpec, ctx: GateContext) -> tuple[bool, str]:
@@ -113,5 +159,8 @@ def applicable(spec: InterventionSpec, ctx: GateContext) -> tuple[bool, str]:
         reason = _unmet(name, cond, ctx)
         if reason:
             return False, reason
+    reason = _layout_misfit(spec, ctx)
+    if reason:
+        return False, reason
 
     return True, ""

@@ -17,7 +17,14 @@ from gitm.kernels.library import load_library
 from gitm.kernels.spec import Applicability, InterventionSpec
 from gitm.optimizer.model_facts import ModelFacts, facts_from_config
 from gitm.optimizer.preconditions import GateContext, _unmet, applicable
-from gitm.planner.context import _engine_launch, _engine_model_facts
+from gitm.planner.context import (
+    _engine_launch,
+    _engine_model_facts,
+    _engine_weights_per_rank,
+)
+from gitm.planner.model_catalogue import load_spec
+from gitm.planner.registry import weights_per_rank
+from gitm.planner.roofline import ShardingConfig
 
 KIMI_K26 = {  # wrapped: the text model sits under text_config
     "architectures": ["KimiK25ForConditionalGeneration"], "model_type": "kimi_k25",
@@ -26,7 +33,8 @@ KIMI_K26 = {  # wrapped: the text model sits under text_config
         "model_type": "kimi_k2", "num_hidden_layers": 61, "hidden_size": 7168,
         "num_attention_heads": 64, "num_key_value_heads": 64, "kv_lora_rank": 512,
         "q_lora_rank": 1536, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
-        "n_routed_experts": 384, "n_shared_experts": 1, "moe_intermediate_size": 2048,
+        "n_routed_experts": 384, "num_experts_per_tok": 8, "n_shared_experts": 1,
+        "moe_intermediate_size": 2048,
         "first_k_dense_replace": 1, "intermediate_size": 18432, "vocab_size": 163840,
         "num_nextn_predict_layers": 0, "dtype": "bfloat16",
         "quantization_config": {
@@ -57,14 +65,14 @@ QWEN3_32B = {**QWEN3_8B, "num_hidden_layers": 64, "hidden_size": 5120,
              "num_attention_heads": 64, "intermediate_size": 25600}
 
 
-def _engine(hf, *, use_mla=None, tp=None, dp=1, ep=False, gmu=0.92):
-    mc = SimpleNamespace(hf_config=hf)
+def _engine(hf, *, use_mla=None, tp=None, dp=1, pp=1, ep=False, gmu=0.92, dtype=None):
+    mc = SimpleNamespace(hf_config=hf, dtype=dtype)
     if use_mla is not None:
         mc.use_mla = use_mla
     return SimpleNamespace(
         model_config=mc,
         parallel_config=SimpleNamespace(tensor_parallel_size=tp, data_parallel_size=dp,
-                                        enable_expert_parallel=ep),
+                                        pipeline_parallel_size=pp, enable_expert_parallel=ep),
         cache_config=SimpleNamespace(gpu_memory_utilization=gmu))
 
 
@@ -73,13 +81,15 @@ def _ctx(engine, **kw):
     return GateContext(workload="vllm-decode", dtype="bf16", hardware="NVIDIA H200",
                        kv_cache_len=32768, num_gpus=8, has_collective=True,
                        has_interconnect=True,
-                       **{**_engine_launch(engine), **asdict(_engine_model_facts(engine)), **kw})
+                       **{"weights_per_rank": _engine_weights_per_rank(engine),
+                          **_engine_launch(engine), **asdict(_engine_model_facts(engine)), **kw})
 
 
 # The launches the hand-tuned results came from. vLLM reports use_mla for each.
 KIMI = _engine(KIMI_K26, use_mla=True, tp=8)
 DEEPSEEK = _engine(DEEPSEEK_V4_FLASH, use_mla=True, tp=8, ep=True)
 QWEN = _engine(QWEN3_8B, use_mla=False, tp=1, dp=8)
+H200 = 141e9
 
 WINNERS = {
     "kimi": (KIMI, ["max_num_batched_tokens_dynamic", "max_num_seqs_dynamic"]),
@@ -163,7 +173,7 @@ def test_every_hand_tuned_winner_survives(model):
     engine, winners = WINNERS[model]
     lib = _lib()
     for name in winners:
-        assert applicable(lib[name], _ctx(engine)) == (True, ""), name
+        assert applicable(lib[name], _ctx(engine, hbm_bytes=H200)) == (True, ""), name
 
 
 def test_what_k26_rejects_and_why():
@@ -212,22 +222,85 @@ def test_custom_all_reduce_needs_tensor_parallel():
     assert applicable(lever, _ctx(KIMI))[0]
 
 
+def test_per_rank_weights_use_the_planner_model():
+    # The catalogue's K2.6 entry prices INT4 experts; published checkpoint 595 GB.
+    k26 = load_spec("kimi-k2.6")
+    assert 590e9 < weights_per_rank(k26, ShardingConfig()) < 600e9
+    assert weights_per_rank(k26, ShardingConfig(tp=8)) < weights_per_rank(k26, ShardingConfig(tp=2))
+    assert _engine_weights_per_rank(QWEN)(1, 1, 1) == pytest.approx(16.4e9, rel=0.01)
+
+
+def test_unquantized_weights_are_priced_at_the_launch_dtype():
+    fp32 = {**QWEN3_8B, "torch_dtype": "float32"}
+    assert _engine_weights_per_rank(_engine(fp32))(1, 1, 1) == pytest.approx(32.8e9, rel=0.01)
+    served_bf16 = _engine(fp32, dtype="torch.bfloat16")  # --dtype bfloat16
+    assert _engine_weights_per_rank(served_bf16)(1, 1, 1) == pytest.approx(16.4e9, rel=0.01)
+    # A quantized checkpoint's weights keep their format whatever --dtype says.
+    k26 = _engine(KIMI_K26, use_mla=True, tp=8, dtype="torch.float32")
+    assert _engine_weights_per_rank(k26)(8, 1, 1) == _engine_weights_per_rank(KIMI)(8, 1, 1)
+
+
+def test_a_layout_lever_needs_the_weights_to_fit():
+    tp2 = _lib()["tensor_parallel_size_2"]
+    k26 = load_spec("kimi-k2.6")
+    kimi = _ctx(KIMI, hbm_bytes=H200,
+                weights_per_rank=lambda tp, ep, dp: weights_per_rank(k26, ShardingConfig(tp, ep, dp)))
+    assert applicable(tp2, kimi)[1].startswith("weights don't fit at tensor_parallel_size=2")
+    qwen32 = _engine(QWEN3_32B, use_mla=False, tp=8)
+    assert applicable(tp2, _ctx(qwen32, hbm_bytes=H200)) == (True, "")
+    # Any input unread: can't tell.
+    assert applicable(tp2, _ctx(qwen32))[0]                                   # no NVML
+    assert applicable(tp2, _ctx(_engine(QWEN3_32B, tp=8, gmu=None), hbm_bytes=H200))[0]
+    # PP isn't in the planner's sharding model: a pipelined launch is can't tell.
+    kimi_pp2 = _ctx(_engine(KIMI_K26, use_mla=True, tp=8, pp=2), hbm_bytes=H200,
+                    weights_per_rank=kimi.weights_per_rank)
+    assert applicable(tp2, kimi_pp2)[0]
+
+
+def test_a_launch_the_planner_says_cant_fit_is_cant_tell():
+    """K2.6 from its config.json: the planner reads compressed-tensors INT4 as bf16
+    and prices the running TP 8 launch at ~259 GB per GPU. The launch runs, so the
+    model is wrong for this checkpoint, and expert parallelism must not be rejected."""
+    assert _ctx(KIMI).weights_per_rank(8, 1, 1) > 0.92 * H200
+    assert applicable(_lib()["enable_expert_parallel"], _ctx(KIMI, hbm_bytes=H200)) == (True, "")
+
+
 def test_an_unread_fact_never_turns_a_pass_into_a_reject():
     """Can't tell is not no: anything a model's facts accept, unread facts accept too."""
     blind = GateContext(workload="vllm-decode", dtype="bf16", hardware="NVIDIA H200",
                         kv_cache_len=32768, num_gpus=8, has_collective=True,
                         has_interconnect=True)
     for engine, _ in WINNERS.values():
-        ctx = _ctx(engine)
+        ctx = _ctx(engine, hbm_bytes=H200)
         for spec in load_library():
             if applicable(spec, ctx)[0]:
                 assert applicable(spec, blind)[0], spec.name
 
 
-def test_planner_context_reads_the_launch(monkeypatch):
+def test_planner_context_reads_the_launch_and_per_gpu_memory(monkeypatch):
     import gitm.planner.context as pc
 
     monkeypatch.setattr(pc, "_query_nvml", lambda: ("NVIDIA H200", 8))
+    monkeypatch.setattr(pc, "_query_nvml_memory", lambda n=1: H200)
     monkeypatch.delenv("GITM_GPU_SKU", raising=False)
     gate = pc.build_planner_context(_engine(QWEN3_32B, use_mla=False, tp=8)).gate
-    assert gate.tensor_parallel_size == 8 and gate.attention_kinds == {"mha"}
+    assert (gate.hbm_bytes, gate.tensor_parallel_size, gate.gpu_memory_utilization) == (H200, 8, 0.92)
+    assert gate.weights_per_rank(2, 1, 1) == pytest.approx(32.8e9, rel=0.01)
+
+
+def test_the_budget_is_the_smallest_of_the_runs_gpus(monkeypatch):
+    import gitm.planner.context as pc
+    import gitm.workloads as wl
+
+    asked = {}
+
+    def infos(kwargs):
+        asked.update(kwargs)
+        return [SimpleNamespace(total=t) for t in (141e9, 80e9)[: kwargs["tensor_parallel_size"]]]
+
+    monkeypatch.setattr(wl, "_nvml_memory_infos", infos)
+    assert pc._query_nvml_memory(2) == 80e9
+    assert asked == {"tensor_parallel_size": 2}
+    assert pc._query_nvml_memory() == 141e9
+    monkeypatch.setattr(wl, "_nvml_memory_infos", lambda kwargs: [])
+    assert pc._query_nvml_memory(8) is None
