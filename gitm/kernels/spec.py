@@ -32,6 +32,12 @@ class Applicability(BaseModel):
     min_gpus: int | None = None
     requires_collective: bool = False
     requires_interconnect: bool = False
+    #: Model filter (ENG-168, ENG-225): conditions on named facts of the gate
+    #: context (``GateContext``), all AND-ed. A condition is a value (equal to),
+    #: or one of ``{"min": x}``, ``{"in": [...]}``, ``{"has": x}``. A fact that
+    #: wasn't read never rejects. E.g. ``{"is_moe": True,
+    #: "weight_format": {"in": ["fp8"]}}``.
+    requires: dict[str, Any] | None = None
     other: str | None = None  # free-form caveat
 
 

@@ -298,10 +298,14 @@ interventions:
     source: https://docs.vllm.ai/en/latest/serving/engine_args.html
     applicability:
       workloads: [vllm-decode]
-      # Not Blackwell: vLLM already defaults to FlashInfer there. MLA models
-      # are refused by vllm_knobs.KNOB_CONFLICTS.
+      # Not Blackwell: vLLM already defaults to FlashInfer there. FLASHINFER
+      # serves non-latent attention, so the model filter rejects it on a model
+      # whose layers are all MLA (K2.6), and keeps it where any layer may be
+      # standard attention (ENG-225). vllm_knobs.KNOB_CONFLICTS still refuses it
+      # at apply time whenever use_mla is on.
       requires_hardware: [A100, H100, H200]
       requires_dtype: [fp16, bf16]
+      requires: {attention_kinds: {has: mha}}
     safety:
       tier: high_risk
       requires_rollback_window_s: 180
@@ -325,6 +329,7 @@ interventions:
     source: https://docs.vllm.ai/en/latest/serving/engine_args.html
     applicability:
       workloads: [vllm-decode]
+      requires: {tensor_parallel_size: {min: 2}}
       other: Only relevant with tensor_parallel_size > 1.
     safety:
       tier: moderate
@@ -469,7 +474,10 @@ interventions:
     source: https://docs.vllm.ai/en/stable/configuration/engine_args/
     applicability:
       workloads: [vllm-decode]
-      requires_dtype: [fp8]
+      # DeepGEMM runs fp8 expert weights. This was requires_dtype: [fp8], which
+      # compares the run dtype (bf16 even on an fp8 checkpoint), so the lever
+      # never applied. The checkpoint's weight format is what decides (ENG-225).
+      requires: {is_moe: true, weight_format: {in: [fp8]}}
       other: >-
         Per-expert decode GEMMs are tall-skinny and low-occupancy, so the backend
         choice matters more than for a dense FFN. No single backend wins across
@@ -499,6 +507,7 @@ interventions:
     source: https://docs.vllm.ai/en/stable/configuration/engine_args/
     applicability:
       workloads: [vllm-decode]
+      requires: {is_moe: true}
       requires_hardware: [A100, H100, H200, B200, B300, GB200, GB300, MI300X, MI355X]
       other: >-
         Multi-GPU only. Trades per-layer all-reduce for all-to-all dispatch/combine
@@ -534,6 +543,7 @@ interventions:
     source: https://docs.vllm.ai/en/stable/configuration/engine_args/
     applicability:
       workloads: [vllm-decode]
+      requires: {is_moe: true}
       other: >-
         Requires expert parallelism (see enable_expert_parallel) — under TP every
         rank slices every expert, so routing skew is symmetric and there is no

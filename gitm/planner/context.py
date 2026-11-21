@@ -14,11 +14,12 @@ introspection is duck-typed so it survives vLLM version drift.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from gitm.optimizer.metrics import HardwarePeak
+from gitm.optimizer.model_facts import ModelFacts, facts_from_config
 from gitm.optimizer.preconditions import GateContext
 from gitm.planner.roofline import HardwareSpec
 
@@ -420,6 +421,51 @@ def hardware_spec_for(peak: HardwarePeak | None) -> HardwareSpec:
     )
 
 
+def _engine_model_facts(engine: Any) -> ModelFacts:
+    """The model filter's facts for the model this engine serves (ENG-168, ENG-225).
+
+    The HF config gives each fact; where vLLM decides for itself, its own answer
+    wins: ``model_config.is_moe`` (what the run record reads) and
+    ``model_config.use_mla`` (vLLM picks MLA from a model-type list, so the
+    config alone can't say "not MLA"). Anything unread stays ``None``.
+    """
+    if engine is None:
+        return ModelFacts()
+    from gitm.tracer.vllm_stats import engine_config_value
+
+    hf = _engine_hf_config(engine)
+    facts = facts_from_config(hf) if hf is not None else ModelFacts()
+    flags = {f: engine_config_value(engine, "model_config", attr)
+             for f, attr in (("is_moe", "is_moe"), ("is_mla", "use_mla"))}
+    return replace(facts, **{f: v for f, v in flags.items() if isinstance(v, bool)})
+
+
+def _engine_hf_config(engine: Any) -> dict[str, Any] | None:
+    """The engine's HF config as a plain dict, or ``None``."""
+    from gitm.tracer.vllm_stats import engine_config_value
+
+    hf = engine_config_value(engine, "model_config", "hf_config")
+    if hf is None:
+        return None
+    try:
+        return dict(hf if isinstance(hf, dict) else hf.to_dict() if hasattr(hf, "to_dict") else vars(hf))
+    except (TypeError, ValueError):
+        return None
+
+
+def _engine_launch(engine: Any) -> dict[str, Any]:
+    """The launch values the gate reads; each is ``None`` when it can't be read."""
+    if engine is None:
+        return {}
+    from gitm.tracer.vllm_stats import engine_config_value
+
+    def positive(section: str, field: str) -> Any:
+        v = engine_config_value(engine, section, field)
+        return v if isinstance(v, int | float) and not isinstance(v, bool) and v > 0 else None
+
+    return {"tensor_parallel_size": positive("parallel_config", "tensor_parallel_size")}
+
+
 def _engine_dtype(engine: Any) -> str | None:
     if engine is None:
         return None
@@ -526,6 +572,7 @@ def build_planner_context(
     peak = peak_for_sku(sku)
     dtype = _engine_dtype(engine)
     kv_len = _engine_kv_len(engine)
+    facts = _engine_model_facts(engine)
 
     gate = GateContext(
         workload=workload,
@@ -535,5 +582,7 @@ def build_planner_context(
         num_gpus=n,
         has_collective=n > 1,
         has_interconnect=n > 1,  # refined later by NVLink/IB probe
+        **_engine_launch(engine),
+        **asdict(facts),
     )
     return PlannerContext(gate=gate, peak=peak, sku=sku, num_gpus=n, sku_source=sku_source)
