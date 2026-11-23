@@ -38,6 +38,11 @@ class Applicability(BaseModel):
     #: wasn't read never rejects. E.g. ``{"is_moe": True,
     #: "weight_format": {"in": ["fp8"]}}``.
     requires: dict[str, Any] | None = None
+    #: A knob that only does something when another knob is set: conditions on the
+    #: launch's engine args (``GateContext.launch_args``), in the ``requires``
+    #: format, plus ``True`` for "on" (set, and not off). E.g.
+    #: ``{"speculative_method": True}``, ``{"decode_context_parallel_size": {"min": 2}}``.
+    parent: dict[str, Any] | None = None
     other: str | None = None  # free-form caveat
 
 

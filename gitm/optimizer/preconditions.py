@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +38,9 @@ class GateContext:
     #: Resident weight bytes on one rank for a layout ``(tp, ep, dp)``, from the
     #: planner's model of this checkpoint (``gitm.planner.registry``).
     weights_per_rank: Callable[[int, int, int], float | None] | None = None
+    #: The launch's engine args by knob name, for the parent and no-op checks. An
+    #: arg that isn't here is "can't tell"; ``None`` (the default) skips both checks.
+    launch_args: Mapping[str, Any] | None = None
 
     @property
     def attention_kinds(self) -> frozenset[str] | None:
@@ -69,6 +72,115 @@ def _unmet(name: str, cond: Any, ctx: GateContext) -> str | None:
 
 def _show(v: Any) -> Any:
     return sorted(v) if isinstance(v, set | frozenset) else v
+
+
+def _norm(v: Any) -> Any:
+    """One spelling per engine-arg value: on/off/true/false as bools, numbers as floats."""
+    if isinstance(v, bool) or v is None:
+        return v
+    if isinstance(v, int | float):
+        return float(v)
+    s = str(v).strip().lower()
+    if s in ("on", "true"):
+        return True
+    if s in ("off", "false"):
+        return False
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def _same(a: Any, b: Any) -> bool | None:
+    """Whether two engine-arg values are one setting: True, False, or None when unsure.
+
+    Unsure is a switch and a number that only Python's ``1.0 == True`` makes equal
+    (``True`` and ``1``, ``False`` and ``0``): the engine reads them alike, but
+    ``vllm_knobs.noop_reason`` keeps them apart. Each check keeps the lever when unsure.
+    """
+    a, b = _norm(a), _norm(b)
+    if a != b:
+        return False
+    return True if isinstance(a, bool) == isinstance(b, bool) else None
+
+
+def _any_same(results: Iterable[bool | None]) -> bool | None:
+    """Any of several :func:`_same` answers: True if one is sure, else None if one is unsure."""
+    vals = list(results)
+    return True if True in vals else (None if None in vals else False)
+
+
+def _is_on(v: Any) -> bool:
+    # On/off, not one setting: here 0 and False are both off, on purpose.
+    # A tuple, not a set: 0.0 and False must both match by ==.
+    return _norm(v) not in (None, False, 0.0, "", "none")
+
+
+def _items(v: Any) -> list[Any] | None:
+    """A launch value's items for ``has``: a list as given, or a command-line list such
+    as ``"1,32"`` or ``"[1, 32]"``. A number has no items (None: can't tell)."""
+    if isinstance(v, list | tuple | set):
+        return list(v)
+    if isinstance(v, str):
+        inner = v.strip().strip("[]()").strip()
+        return [x.strip().strip("'\"") for x in inner.split(",")] if inner else []
+    return None
+
+
+def _launch_meets(op: str, have: Any, want: Any) -> bool | None:
+    """Whether a launch value meets one ``parent`` condition; None when the two can't
+    be compared (can't tell). An unset value (None) meets nothing."""
+    h = _norm(have)
+    if h is None:
+        return False
+    if op == "in":
+        return _any_same(_same(have, w) for w in (want if isinstance(want, list | tuple | set)
+                                                  else [want]))
+    if op == "has":
+        items = _items(have)
+        return None if items is None else _any_same(_same(x, want) for x in items)
+    w = _norm(want)
+    if isinstance(h, bool) != isinstance(w, bool):  # a switch has no order with a number
+        return None
+    try:
+        return _OPS[op](h, w)
+    except TypeError:
+        return None
+
+
+def _parent_unmet(name: str, cond: Any, args: Mapping[str, Any]) -> str | None:
+    """Why the launch fails one ``parent`` condition, or None (met, or can't tell)."""
+    if isinstance(cond, dict) and (len(cond) != 1 or next(iter(cond)) not in _OPS):
+        raise ValueError(f"unknown condition {cond!r} on parent {name!r}")
+    if name not in args:
+        return None
+    have = args[name]
+    if cond is True:
+        return None if _is_on(have) else f"needs {name} on in the launch; it is {have}"
+    if isinstance(cond, dict):
+        ((op, want),) = cond.items()
+        # Args from a command line arrive as strings: compare "8" as 8, and the allowed
+        # values in the same spelling. A value that still can't be compared is can't
+        # tell, not a reject.
+        met = _launch_meets(op, have, want)
+        if met is None:
+            return None
+        return None if met else f"needs {name} {op} {want} in the launch; it is {have}"
+    return None if _same(have, cond) is not False else (
+        f"needs {name} = {cond} in the launch; it is {have}")
+
+
+def _no_op(spec: InterventionSpec, ctx: GateContext) -> str | None:
+    """Why the candidate is the launch already, or None (it changes something, or can't tell)."""
+    args = ctx.launch_args
+    if args is None or spec.value_multiplier is not None or spec.value_multiplier_grid:
+        return None
+    pairs = spec.knobs or ({spec.knob: spec.value} if spec.value is not None else {})
+    if not pairs or any(k not in args or _same(args[k], v) is not True
+                        for k, v in pairs.items()):
+        return None
+    return "no-op: already the launch value (" + ", ".join(
+        f"{k}={v}" for k, v in pairs.items()) + ")"
 
 
 #: Layout knobs, as the field of the launch layout each one sets.
@@ -159,6 +271,16 @@ def applicable(spec: InterventionSpec, ctx: GateContext) -> tuple[bool, str]:
         reason = _unmet(name, cond, ctx)
         if reason:
             return False, reason
+    # A child knob does nothing unless its parent is set in the launch; a candidate
+    # equal to the launch tests nothing. An arg that wasn't read never rejects, but a
+    # malformed condition raises either way.
+    for name, cond in (app.parent or {}).items():
+        reason = _parent_unmet(name, cond, ctx.launch_args or {})
+        if reason:
+            return False, reason
+    reason = _no_op(spec, ctx)
+    if reason:
+        return False, reason
     reason = _layout_misfit(spec, ctx)
     if reason:
         return False, reason
