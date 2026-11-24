@@ -1,0 +1,117 @@
+name: Deploy GitM
+
+# Once a day, build a tested gitm wheel from main and deploy it to the H200 nodes
+# (gm1, gm2). Scheduled (not per-merge) to keep GitHub Actions minutes down and to
+# avoid overlapping runs when PRs land in batches. Only main is built/deployed —
+# never PR code. Manual runs via workflow_dispatch.
+#
+# The deploy job runs on a self-hosted, org-managed runner (label: gitm-deploy)
+# that can reach the private nodes, using repo-level secrets. Until that runner
+# exists (see docs/DEPLOYMENT.md), build+test still run and publish the artifact;
+# the deploy job simply waits for a runner (inert).
+on:
+  schedule:
+    - cron: "0 9 * * *"      # daily, 09:00 UTC (before the 10:00 UTC nightly smoke)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Deploy in dry-run mode (print actions, change nothing on the nodes)"
+        type: boolean
+        default: false
+
+# Least privilege: the workflow only needs to read the repo and read artifacts.
+permissions:
+  contents: read
+
+# Never let two production deploys overlap; queue them, don't cancel a running one.
+concurrency:
+  group: gitm-deploy-production
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Tests (no GPU)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install (dev + bench extras)
+        run: |
+          python -m pip install -U pip
+          pip install -e ".[dev,bench]"
+      - name: pytest
+        run: pytest
+
+  build:
+    name: Build wheel
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      wheel: ${{ steps.build.outputs.wheel }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the wheel (hatchling)
+        id: build
+        run: |
+          python -m pip install -U pip build
+          python -m build --wheel --outdir dist
+          wheel="$(ls dist/*.whl)"
+          sha256="$(sha256sum "$wheel" | cut -d' ' -f1)"
+          sha256sum "$wheel" > "$wheel.sha256"
+          echo "wheel=$(basename "$wheel")" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "Built $(basename "$wheel")  sha256=$sha256  commit=${GITHUB_SHA}"
+      - name: Upload wheel artifact (keyed to the commit SHA)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitm-wheel-${{ github.sha }}
+          path: |
+            dist/*.whl
+            dist/*.whl.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy to H200 nodes
+    needs: build
+    # Org-managed runner that can reach the private nodes. Label must be
+    # registered by an admin (docs/DEPLOYMENT.md); until then this job waits.
+    runs-on: [self-hosted, gitm-deploy]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the tested wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: gitm-wheel-${{ github.sha }}
+          path: dist
+      - name: Stage the deploy SSH key (from the runner's secret store)
+        env:
+          GITM_DEPLOY_SSH_KEY: ${{ secrets.GITM_DEPLOY_SSH_KEY }}
+          GITM_DEPLOY_KNOWN_HOSTS: ${{ secrets.GITM_DEPLOY_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$GITM_DEPLOY_SSH_KEY" > "$RUNNER_TEMP/ssh/deploy_key"
+          printf '%s\n' "$GITM_DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/ssh/known_hosts"
+          chmod 600 "$RUNNER_TEMP/ssh/deploy_key" "$RUNNER_TEMP/ssh/known_hosts"
+          # Never echo the key; this only confirms it is non-empty.
+          test -s "$RUNNER_TEMP/ssh/deploy_key" || { echo "::error::deploy key secret is empty"; exit 1; }
+      - name: Deploy (gm1 then gm2; verify each; rollback on failure)
+        env:
+          DEPLOY_SSH_KEY: ${{ runner.temp }}/ssh/deploy_key
+          DEPLOY_KNOWN_HOSTS: ${{ runner.temp }}/ssh/known_hosts
+          DEPLOY_NODES: ${{ vars.GITM_DEPLOY_NODES }}      # e.g. "gitm-deploy@gm1.internal gitm-deploy@gm2.internal"
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}     # deploy.sh reads DRY_RUN from the env
+        run: |
+          wheel="$(ls dist/*.whl)"
+          bash scripts/deployment/deploy.sh --wheel "$wheel" --sha "${GITHUB_SHA}"
