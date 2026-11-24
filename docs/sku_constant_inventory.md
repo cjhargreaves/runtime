@@ -11,24 +11,31 @@ in the catalogue.
 
 ---
 
-## Ceiling — all peaks in one file
+## Ceiling — datasheet catalogue (not measured)
 
-[`gitm/planner/context.py`](../gitm/planner/context.py) is the source of truth.
-Wired into `HardwareSpec` via `hardware_spec_for` (lines 389–420).
+[`gitm/planner/catalogue.yaml`](../gitm/planner/catalogue.yaml) datasheet rows are
+loaded by [`gitm/planner/sku_catalogue.py`](../gitm/planner/sku_catalogue.py) and
+merged into [`gitm/planner/context.py`](../gitm/planner/context.py) at import.
+`hardware_spec_for` builds the roofline `HardwareSpec`.
 
-| Line | What | Value |
-|---:|---|---|
-| 47 | dense fp16/bf16 FLOP/s, HBM B/s | `989e12`, `4800e9` |
-| 96 | fp8 / fp32 FLOP/s (no fp4 on Hopper) | `1979e12`, `67e12` |
-| 114 | NVLink 4 B/s | `900e9` |
-| 131 | arch tag | `"hopper"` |
-| 149 | HBM capacity (SXM) | `141e9` |
+H200 has **no** remaining hardcoded peaks in the context fallbacks. Values
+(identical to the former inventory):
 
-These match the H200 SXM datasheet as **dense** peaks (NVIDIA’s page lists the
-sparsity-doubled figures). SM count and L2 are not in the planner.
+| Field | Value |
+|---|---|
+| dense fp16/bf16 FLOP/s | `989e12` |
+| HBM B/s | `4800e9` |
+| fp8 FLOP/s | `1979e12` |
+| fp32 FLOP/s | `67e12` |
+| fp4 | none (`0.0` in spec) |
+| NVLink 4 B/s | `900e9` |
+| arch | `"hopper"` |
+| HBM capacity (SXM) | `141e9` |
 
-Same numbers also appear in a few tests and design notes; those are copies, not
-a second source.
+`measured:` in the catalogue is calibration-only — never wired into
+`HardwareSpec` (would change residual floors / lever ranking).
+
+Regression: [`tests/planner/test_h200_catalogue_identity.py`](../tests/planner/test_h200_catalogue_identity.py).
 
 ---
 
@@ -36,23 +43,17 @@ a second source.
 
 [`gitm/telemetry/collector.py`](../gitm/telemetry/collector.py) and the NVIDIA
 backend are SKU-agnostic NVML. The only nearby constant is a global 1 Hz poll
-(`interval_s = 1.0`, line 20).
+(`interval_s = 1.0`).
 
 ---
 
-## Levers — no H200 numeric ranges
+## Levers — relative ranges (unchanged)
 
-[`gitm/kernels/library.yaml`](../gitm/kernels/library.yaml) uses shared relative
-grids. Batch / KV / TP / PP are not derived from SKU peaks.
-
-H200 only shows up in `requires_hardware` allow-lists on these levers
-(search the lever `name:` — line numbers drift):
-
-- `kv_cache_dtype_fp8`
-- `attention_backend_flashinfer`
-- `tensor_parallel_size_2`
-- `pipeline_parallel_size_2`
-- `enable_expert_parallel`
+[`gitm/kernels/library.yaml`](../gitm/kernels/library.yaml) still uses shared
+relative grids (`value_multiplier_grid`, fixed TP/PP=2). H200 only appears in
+`requires_hardware` allow-lists on: `kv_cache_dtype_fp8`,
+`attention_backend_flashinfer`, `tensor_parallel_size_2`,
+`pipeline_parallel_size_2`, `enable_expert_parallel`.
 
 ---
 

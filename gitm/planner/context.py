@@ -23,114 +23,61 @@ from gitm.optimizer.metrics import HardwarePeak
 from gitm.optimizer.model_facts import ModelFacts, facts_from_config
 from gitm.optimizer.preconditions import GateContext
 from gitm.planner.roofline import HardwareSpec, ShardingConfig
+from gitm.planner.sku_catalogue import load_sku_rows
 
-# Dense fp16/bf16 tensor-core peaks (FLOP/s) and HBM bandwidth (bytes/s) by SKU
-# substring. Conservative vendor figures; used for HFU/MFU/MBU denominators
-# (below) and, via :func:`hardware_spec_for`, for the roofline prediction
-# itself. "L40" must stay ordered before "L4" (see peak_for_sku) since "l4" is
-# a substring of "l40" and the first substring match wins.
-_PEAKS: dict[str, tuple[float, float]] = {
-    # "GB200" must precede "B200": the latter is a substring of the former, and
-    # the first substring match wins. Here they differ only in HBM bandwidth:
-    # 7.7 TB/s per GPU for HGX B200 (NVIDIA doc 3384703 Dec 2024 p.7) against
-    # 8 TB/s for the GB200 GPU (doc 4204213 Oct 2025 p.8); GB200's ~11% higher
-    # compute peaks are not carried. DGX B200 (64 TB/s per board, so 8) shows
-    # up in NVML as "NVIDIA B200" too; the B200 row takes the lower figure.
-    # Blackwell Ultra raises dense fp4 by ~1.67x and doubles HBM, but leaves
-    # bf16/fp8 and — decisively for decode — memory bandwidth unchanged at
-    # 8 TB/s (3.9% over HGX B200's 7.7). A memory-bound decode step therefore
-    # sees essentially none of the uplift, which is only visible if these are
-    # separate entries.
+# ---------------------------------------------------------------------------
+# Peak tables: datasheet rows from catalogue.yaml, plus fallbacks for SKUs the
+# catalogue does not cover yet (AMD, older NVIDIA, Blackwell Ultra). Dense
+# figures only (no 2:4 sparsity). Matching is longest-key-first so ``GB200``
+# wins over ``B200``, ``L40S`` over ``L40``, and ``L40`` over ``L4``. Datasheet
+# only — never ``measured:`` (that would raise residual floors and re-order
+# levers). ``GB200`` stays on the fallback row: catalogue compute is ~11% above
+# the planner's historical B200 2250e12; keep that understatement until a
+# deliberate cutover. Missing interconnect → ``0.0`` (unpriced, not free).
+# ---------------------------------------------------------------------------
+
+# Catalogue SKUs whose planner peaks stay on the fallback tables for now.
+_CATALOGUE_SKIP = frozenset({"GB200"})
+
+# Fallbacks for SKUs not (yet) driven by catalogue.yaml, and for _CATALOGUE_SKIP.
+# Dense fp16/bf16 FLOP/s and HBM bytes/s.
+_FALLBACK_PEAKS: dict[str, tuple[float, float]] = {
     "GB300": (2250e12, 8000e9),
     "B300": (2250e12, 8000e9),
+    # Intentional: same compute as B200, 8 TB/s HBM (see module comment).
     "GB200": (2250e12, 8000e9),
-    "B200": (2250e12, 7700e9),
-    "H100": (989e12, 3350e9),
-    "H200": (989e12, 4800e9),
-    # CDNA4. Dense matrix bf16 peak — AMD quotes 5 PFLOPS *with* 2:4 sparsity,
-    # which does not apply to a dense decode step. 288 GB HBM3E at 8 TB/s puts
-    # its decode roofline knee near B200's despite the different flops.
+    # CDNA4 dense matrix bf16 — AMD's 5 PFLOPS quote includes 2:4 sparsity.
     "MI355X": (2500e12, 8000e9),
-    "A100-SXM": (312e12, 2039e9),
-    "A100": (312e12, 1555e9),  # PCIe / 40GB fallback
-    "L40": (181e12, 864e9),
+    "A100-SXM": (312e12, 2039e9),  # also filled from catalogue A100 + SXM variant
+    "A100": (312e12, 1555e9),  # PCIe / 40GB — do not replace with SXM catalogue row
+    "L40": (181e12, 864e9),  # distinct from catalogue L40S
     "L4": (121e12, 300e9),
-    "T4": (65e12, 320e9),  # the common free-tier Colab GPU
+    "T4": (65e12, 320e9),
     "V100": (125e12, 900e9),
 }
 
-# Low-precision tensor-core peaks (FLOP/s), keyed by the same SKU substrings as
-# ``_PEAKS``. A SKU absent here has no fp8/fp4 path *or* no catalogue entry yet;
-# both resolve identically in :func:`gitm.planner.roofline.resolve_peak`, which
-# falls back up the precision ladder and flags the prediction.
-#
-# Dense figures, no 2:4 sparsity — the sparsity-doubled numbers in vendor
-# marketing do not apply to a dense decode step, and using them would halve every
-# predicted compute time and so double the apparent headroom.
-#
-_QUANT_PEAKS: dict[str, dict[str, float]] = {
-    # Blackwell Ultra: 15 PFLOPS dense fp4, with fp8/bf16 carried over from B200.
-    # fp32 is the CUDA-core rate: HGX B200 and HGX B300 both list 600 TFLOPS
-    # FP32 across eight GPUs (NVIDIA HGX datasheets; Lenovo Press LP2226), and
-    # GB200/GB300 are the same silicon per GPU. Without it an fp32 router on
-    # B200 priced at A100's 19.5 TF/s and the K2.6 case's planner run carried
-    # 0.54 ms of router compute that the hardware does not impose. Unlike a
-    # missing fp8/fp4 peak this fallback is NOT flagged, so every Blackwell
-    # entry carries the figure rather than one.
+_FALLBACK_QUANT: dict[str, dict[str, float]] = {
     "GB300": {"fp8": 4500e12, "fp4": 15000e12, "fp32": 75e12},
     "B300": {"fp8": 4500e12, "fp4": 15000e12, "fp32": 75e12},
     "GB200": {"fp8": 4500e12, "fp4": 9000e12, "fp32": 75e12},
-    "B200": {"fp8": 4500e12, "fp4": 9000e12, "fp32": 75e12},
-    # Hopper has fp8 tensor cores and no fp4 path. An fp4 checkpoint does not
-    # therefore price against fp8: vLLM runs it through Marlin, which dequantises
-    # in registers and multiplies in bf16, so ``resolve_execution`` sends it to
-    # the fp16/bf16 peak. The fp8 figure is only the ladder fallback for a SKU
-    # whose arch is unknown.
-    #
-    # ``fp32`` is the *vector* (non-tensor-core) rate, and it is here because
-    # mixed-precision checkpoints run a genuinely fp32 op: the MoE router casts
-    # to float before scoring. Without an entry the router prices against the
-    # A100 dataclass default of 19.5 TF/s, and unlike a missing fp8 peak this one
-    # is NOT flagged — ``resolve_peak`` returns the fp32 field directly, so
-    # ``peak_is_fallback`` stays False and the wrong roofline bound looks
-    # measured. On H200 the difference is 3.4x on that node.
-    "H100": {"fp8": 1979e12, "fp32": 67e12},
-    "H200": {"fp8": 1979e12, "fp32": 67e12},
-    # CDNA4 dense rates; fp4 is the FP6/FP4 shared path. fp32 is the vector
-    # rate, present for the same router-scoring reason as Hopper's.
+    # B200 / H100 / H200 quant peaks come from catalogue.yaml (not fallbacks).
+    # CDNA4: fp4 is the FP6/FP4 shared path; fp32 is the vector rate (router).
     "MI355X": {"fp8": 5000e12, "fp4": 10000e12, "fp32": 157e12},
 }
 
-
-# Per-GPU bidirectional NVLink bandwidth (bytes/s), same substring keys. Used to
-# price the collectives a sharded graph emits. A SKU absent here leaves the spec
-# at 0.0, which makes the sharded planner report collectives as unpriced instead
-# of predicting them as free — an unpriced node is a visible gap, a free one is a
-# wrong ceiling.
-_INTERCONNECT: dict[str, float] = {
-    "GB300": 1800e9,  # NVLink 5
+_FALLBACK_INTERCONNECT: dict[str, float] = {
+    "GB300": 1800e9,
     "B300": 1800e9,
     "GB200": 1800e9,
-    "B200": 1800e9,
-    "H100": 900e9,  # NVLink 4
-    "H200": 900e9,
-    "A100": 600e9,  # NVLink 3
-    "MI355X": 1075e9,  # xGMI / Infinity Fabric, 7 links, aggregate bidirectional
+    "MI355X": 1075e9,  # xGMI / Infinity Fabric aggregate bidirectional
+    "A100": 600e9,
+    # L40 has no NVLink — leave absent so interconnect stays 0.0 (unpriced).
 }
 
-
-# Tensor-core generation per SKU substring, same first-match ordering as
-# ``_PEAKS``. It decides what a quantised checkpoint *executes* as, which the
-# peak tables alone cannot: Hopper has fp8 tensor cores and no fp4 or
-# microscaling path, so an NVFP4 or MXFP4 expert runs through Marlin at bf16
-# (see ``roofline.resolve_execution``); CDNA4 has MX fp4/fp8 but no NVFP4.
-_ARCH: dict[str, str] = {
+_FALLBACK_ARCH: dict[str, str] = {
     "GB300": "blackwell",
     "B300": "blackwell",
     "GB200": "blackwell",
-    "B200": "blackwell",
-    "H100": "hopper",
-    "H200": "hopper",
     "MI355X": "cdna4",
     "A100": "ampere",
     "L40": "ada",
@@ -139,16 +86,10 @@ _ARCH: dict[str, str] = {
     "V100": "volta",
 }
 
-# HBM per GPU (bytes), for deployment fit. Vendor figures: H200 SXM 141 GB, H100
-# SXM 80 GB, HGX B200 1,440 GB / 8, HGX B300 2.3 TB / 8, GB200 NVL72 13.4 TB / 72,
-# GB300 NVL72 20.7 TB / 72, MI355X 288 GB.
-_MEMORY: dict[str, float] = {
+_FALLBACK_MEMORY: dict[str, float] = {
     "GB300": 288e9,
     "B300": 288e9,
     "GB200": 186e9,
-    "B200": 180e9,
-    "H100": 80e9,
-    "H200": 141e9,
     "MI355X": 288e9,
     "A100-SXM": 80e9,
     "A100": 40e9,
@@ -157,6 +98,79 @@ _MEMORY: dict[str, float] = {
     "T4": 16e9,
     "V100": 32e9,
 }
+
+
+def _ordered(table: dict[str, Any]) -> dict[str, Any]:
+    """Longest SKU key first so substring match prefers the more specific row."""
+    return dict(sorted(table.items(), key=lambda kv: len(kv[0]), reverse=True))
+
+
+def _catalogue_table_key(row: dict[str, Any]) -> str | None:
+    """Map a catalogue row to a match key without clobbering generic fallbacks.
+
+    Catalogue ``A100`` + ``SXM4-80GB`` → ``A100-SXM`` so ``NVIDIA A100-PCIE-40GB``
+    still hits the PCIe ``A100`` fallback (40 GB / 1.555 TB/s), not SXM limits.
+    """
+    key = str(row.get("sku") or "")
+    if not key:
+        return None
+    variant = str(row.get("sku_variant") or "")
+    if key == "A100" and "SXM" in variant.upper():
+        return "A100-SXM"
+    return key
+
+
+def _merge_catalogue_tables() -> tuple[
+    dict[str, tuple[float, float]],
+    dict[str, dict[str, float]],
+    dict[str, float],
+    dict[str, str],
+    dict[str, float],
+]:
+    peaks = dict(_FALLBACK_PEAKS)
+    quant = {k: dict(v) for k, v in _FALLBACK_QUANT.items()}
+    interconnect = dict(_FALLBACK_INTERCONNECT)
+    arch = dict(_FALLBACK_ARCH)
+    memory = dict(_FALLBACK_MEMORY)
+
+    for row in load_sku_rows():
+        key = _catalogue_table_key(row)
+        if not key or key in _CATALOGUE_SKIP:
+            continue
+        fp16 = row.get("peak_flops_fp16_per_s")
+        hbm = row.get("hbm_bw_bytes_per_s")
+        if isinstance(fp16, int | float) and isinstance(hbm, int | float):
+            peaks[key] = (float(fp16), float(hbm))
+        q: dict[str, float] = {}
+        for field, name in (
+            ("peak_flops_fp8_per_s", "fp8"),
+            ("peak_flops_fp4_per_s", "fp4"),
+            ("peak_flops_fp32_per_s", "fp32"),
+        ):
+            val = row.get(field)
+            if isinstance(val, int | float):
+                q[name] = float(val)
+        if q:
+            quant[key] = q
+        ic = row.get("interconnect_bw_bytes_per_s")
+        if isinstance(ic, int | float):
+            interconnect[key] = float(ic)
+        if row.get("arch"):
+            arch[key] = str(row["arch"])
+        cap = row.get("hbm_capacity_bytes")
+        if isinstance(cap, int | float):
+            memory[key] = float(cap)
+
+    return (
+        _ordered(peaks),
+        _ordered(quant),
+        _ordered(interconnect),
+        _ordered(arch),
+        _ordered(memory),
+    )
+
+
+_PEAKS, _QUANT_PEAKS, _INTERCONNECT, _ARCH, _MEMORY = _merge_catalogue_tables()
 
 
 def _first_match(table: dict[str, Any], sku: str | None, default: Any) -> Any:
@@ -408,7 +422,12 @@ def hardware_spec_for(peak: HardwarePeak | None) -> HardwareSpec:
     Falls back to ``HardwareSpec()`` (A100-SXM4-80GB) when the SKU wasn't
     recognized (unknown NVML name, ``GITM_GPU_SKU`` unset, no GPU) — the same
     default ``predict_graph`` silently used everywhere before this existed.
-    ``peak_flops`` covers fp16/bf16; fp8/fp4 come from ``_QUANT_PEAKS`` when the
+
+    Peaks come from ``catalogue.yaml`` datasheet rows (merged at import) plus
+    fallbacks for SKUs the catalogue does not cover. ``measured:`` is never
+    used here.
+
+    ``peak_flops`` covers fp16/bf16; fp8/fp4 come from the quant table when the
     SKU has them, and stay ``0.0`` otherwise so ``resolve_peak`` can fall back
     and mark the prediction rather than pricing an fp4 GEMM at the bf16 rate.
     fp32 comes from the same table where the SKU has a figure; where it does not,

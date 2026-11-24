@@ -91,7 +91,7 @@ def test_unknown_sku_yields_no_peak(monkeypatch):
 
 def test_t4_and_l4_skus_resolve_distinct_peaks(monkeypatch):
     """The two common free/cheap Colab GPUs must not collide (T4 is weaker in
-    both compute and bandwidth than L4) and must not match the L40 entry."""
+    both compute and bandwidth than L4) and L40S must stay above L4 (catalogue)."""
     from gitm.planner.context import build_planner_context
 
     monkeypatch.setenv("GITM_GPU_SKU", "Tesla T4")
@@ -103,8 +103,9 @@ def test_t4_and_l4_skus_resolve_distinct_peaks(monkeypatch):
     assert l4 is not None and l4.peak_flops == 121e12 and l4.peak_bw_bytes_s == 300e9
 
     monkeypatch.setenv("GITM_GPU_SKU", "NVIDIA L40S")
-    l40 = build_planner_context(engine=None, num_gpus=1).peak
-    assert l40 is not None and l40.peak_flops == 181e12  # not the L4 entry
+    l40s = build_planner_context(engine=None, num_gpus=1).peak
+    assert l40s is not None and l40s.peak_flops == 3.6205e14  # catalogue, not L4/L40
+    assert l40s.peak_flops != l4.peak_flops
 
 
 def test_hardware_spec_for_uses_detected_peak_not_default():

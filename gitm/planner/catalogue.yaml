@@ -1,10 +1,9 @@
-# Vendor GPU peak catalogue — not loaded by code yet.
-# Dense Tensor Core peaks (half of NVIDIA sparse marketing figures).
-# Floats as 9.89e+14 (PyYAML treats 989e12 as a string).
+# Vendor GPU peak catalogue — datasheet rows feed planner HardwareSpec
+# (gitm/planner/context.py via sku_catalogue.py). Dense Tensor Core peaks only
+# (half of NVIDIA sparse marketing). measured: is calibration-only, never a
+# ceiling. Floats as 9.89e+14 (PyYAML treats 989e12 as a string).
 # Units: FLOP/s, bytes/s, bytes. sources.<field> = datasheet citation.
-# measured: filled by `gitm calibrate-peaks` (null until a run records them).
-# GB200 compute here is the datasheet GPU column; context.py still uses B200's
-# 2250e12 until wire-up.
+# GB200 stays on context.py fallback (_CATALOGUE_SKIP) until a deliberate cutover.
 
 skus:
   - sku: A100

@@ -81,30 +81,30 @@ def test_match_sku_prefers_longest():
     assert match_sku_row(cat, "NVIDIA H200") is None
 
 
-def test_catalogue_loader_reads_measured_stubs():
+def test_catalogue_loader_reads_measured_shape():
+    """Every SKU has a measured block; populated calibrations are allowed on any row."""
     cat = load_catalogue(default_catalogue_path())
     assert cat["skus"]
     for row in cat["skus"]:
         measured = row.get("measured")
         assert isinstance(measured, dict), row["sku"]
-        assert "run_id" in measured
+        assert isinstance(measured.get("run_id"), str)
         assert isinstance(measured.get("ratios"), dict)
         for key in DATASHEET_FIELDS:
             assert key in measured
-        # H200 has a live calibration fill; other SKUs stay null stubs.
-        if row["sku"] == "H200":
+            val = measured[key]
+            assert val is None or isinstance(val, int | float), f"{row['sku']}.{key}"
+        for ratio_val in measured["ratios"].values():
+            assert isinstance(ratio_val, int | float)
+        # Populated rows must have a run_id; empty stubs keep "".
+        if any(measured[k] is not None for k in DATASHEET_FIELDS):
             assert measured["run_id"]
-            assert measured["peak_flops_fp16_per_s"] is not None
-            assert measured["ratios"]
-            # HBM counts read+write (~0.9× datasheet); interconnect is probe-limited (~0.43×).
-            assert measured["hbm_bw_bytes_per_s"] > 4.0e12
-            assert measured["interconnect_bw_bytes_per_s"] is not None
-            assert measured["ratios"]["hbm_bw_bytes_per_s"] > 0.8
-        else:
-            assert measured.get("run_id") == ""
-            assert measured.get("ratios") == {}
-            for key in DATASHEET_FIELDS:
-                assert measured[key] is None
+    # H200 currently has a live fill — sanity-check accounting, not exclusivity.
+    h200 = next(r for r in cat["skus"] if r["sku"] == "H200")
+    m = h200["measured"]
+    assert m["peak_flops_fp16_per_s"] is not None
+    assert m["hbm_bw_bytes_per_s"] > 4.0e12
+    assert m["ratios"]["hbm_bw_bytes_per_s"] > 0.8
 
 
 def test_write_outputs_json_schema_keys(tmp_path: Path):
