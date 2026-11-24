@@ -161,6 +161,6 @@ provenance:
       bytes on every node use weight_dtype. lm_head (bf16, 1.23 GB) is priced at
       0.61 GB per decode step — 2x low on the largest single non-expert weight
       read — and the fp32 router ~4x low (fp8 block bytes vs 4 B). A code change is needed (per-op stored dtype;
-      see tests/test_catalogue_gqa_moe_new.py).
+      see tests/planner/test_catalogue_gqa_moe_new.py).
     - Per-layer (full-width) QK RMSNorm's TP reduction, if any — see estimated.
     - Sigmoid routing with e_score_correction_bias (one elementwise add; free).

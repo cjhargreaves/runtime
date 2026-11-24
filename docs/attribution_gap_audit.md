@@ -50,7 +50,7 @@ marked closed below.
 
 Checks ran from the repo root with `.venv/bin/python` and fixed random seeds.
 Where a check builds its own input, it uses real kernel names from
-`tests/test_deviation_alignment.py:55-68` wherever they exist; names with no
+`tests/optimizer/test_deviation_alignment.py:55-68` wherever they exist; names with no
 real source are marked *illustrative*. Because Granger does not run as
 installed (G-01), its behaviour when it does run was checked with the removed
 `verbose=` argument dropped; those checks are marked *(G-01 bypassed)*.
@@ -299,7 +299,7 @@ implemented. **Low:** cosmetic, or dead code.
 **`worst_device_comm` splits by `device_id` alone, merging ranks that share a local ID.**
 - **Code path:** `collective_signal.py:61-63`. Its docstring (`collective_signal.py:46-53`) says overlap math must stay within one device; `deviation.observed_scopes` (`deviation.py:395-413`) keys on `(pid, device_id)`.
 - **Failure case:** in one-process-per-GPU TP where every worker reports `device_id=0`, one rank's GEMMs hide another's all-reduce and exposed comm reads as 0. The run reads clean unless merged comm clears the 20% `collective_dominant` floor.
-- **Evidence:** VERIFIED. Two pids sharing `device_id=0`: 0 ns exposed comm; distinct IDs: 2,000,000 ns. `tests/test_collective_signal.py:96` covers only distinct IDs.
+- **Evidence:** VERIFIED. Two pids sharing `device_id=0`: 0 ns exposed comm; distinct IDs: 2,000,000 ns. `tests/optimizer/test_collective_signal.py:96` covers only distinct IDs.
 - **What would close it:** process (rank) identity alongside `device_id` as the device key.
 
 #### G-19 · High · Q2, Q3
@@ -329,14 +329,14 @@ implemented. **Low:** cosmetic, or dead code.
 **Several `_OP_RULES` patterns route kernels to the wrong op.**
 - **Code path:** `deviation.py:51-52` (`"nccl"` → `tp_all_reduce`), `deviation.py:176` (`"logits"` → `lm_head`), `deviation.py:158` (`"index_select"` → `embed_tokens`).
 - **Failure case:** `ncclDevKernel_SendRecv` (PP point-to-point) and `ncclDevKernel_Broadcast_*` are priced against the TP all-reduce prediction.
-- **Evidence:** VERIFIED with real NCCL names (`ncclDevKernel_SendRecv` also appears at `tests/test_importers_hypothesis.py:156`). The `logits` and `index_select` rules misroute *illustrative* names (`apply_penalties_to_logits`, `index_select_kernel`); no captured trace in the repo contains such a kernel, and PyTorch's real `indexSelectLargeIndex` is not matched.
+- **Evidence:** VERIFIED with real NCCL names (`ncclDevKernel_SendRecv` also appears at `tests/importers/test_importers_hypothesis.py:156`). The `logits` and `index_select` rules misroute *illustrative* names (`apply_penalties_to_logits`, `index_select_kernel`); no captured trace in the repo contains such a kernel, and PyTorch's real `indexSelectLargeIndex` is not matched.
 - **What would close it:** the NCCL collective type and a name→op table built from captured traces.
 
 #### G-23 · Medium · Q2
 **The NVTX range overrides the router's own identity.**
 - **Code path:** `deviation.py:204-207`; the exemption list omits `moe_router`, `attn_qnorm_rope_insert` and `embed_tokens`.
 - **Failure case:** a router inside the MoE NVTX range is compared with the expert-GEMM prediction, though `moe_router` has its own node.
-- **Evidence:** VERIFIED. `observed_op("topk_softmax_kernel", "moe_routed")` returns `"moe_routed"`; `classify_op` alone returns `"moe_router"` (real name, `tests/test_kernel_taxonomy.py:47`). The kimi-k2.6 graph has a `moe_router` node.
+- **Evidence:** VERIFIED. `observed_op("topk_softmax_kernel", "moe_routed")` returns `"moe_routed"`; `classify_op` alone returns `"moe_router"` (real name, `tests/tracer/test_kernel_taxonomy.py:47`). The kimi-k2.6 graph has a `moe_router` node.
 - **What would close it:** kernel identity taking precedence for every op that has its own graph node.
 
 #### G-24 · Medium · Q1

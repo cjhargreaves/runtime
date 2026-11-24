@@ -1378,7 +1378,7 @@ Everything except `--fire` is CPU-only.
 
 Read-only viewer bound to `127.0.0.1`. Routes: `/api/describe`, `/api/replay`, `/api/sweep`. Paths sandboxed under a configured root (default: committed fixtures); refuses anything outside that root.
 
-### Tests (`tests/test_traffic.py`)
+### Tests (`tests/traffic/test_traffic.py`)
 
 Pin the behaviors this doc describes, including: fixture labels; every `DropReason` fires; `FILTERED_OUT` ≠ defect; provenance reconcile; replay round-trip; refuse truncate at `block_tokens=16`; session replay understates reuse; regime axes separate traces; parameterized envelope; argv; version guard; join drops misleading fields / catches 32× short / both pacing failures; `unjoined_keys` empty for the recorded real-run keys.
 

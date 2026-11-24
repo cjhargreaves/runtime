@@ -5,7 +5,7 @@ cause. This document states which of them the monitor's observations can tell
 apart, under what assumptions, and what would separate the pairs it cannot.
 
 **Pinned to** `21348b5` (main, 2026-09-24); code citations are lines at that commit.
-Every lemma and tested claim has a test in `tests/test_mechanism_fixtures.py`,
+Every lemma and tested claim has a test in `tests/optimizer/test_mechanism_fixtures.py`,
 built with the CPU-only generator `gitm/optimizer/mechanism_fixtures.py` and run
 through the real `monitor.residuals`, `check_invariants` and
 `node_rollup.device_comm_stats`. P5 and P6 are derived only. Nothing has run on

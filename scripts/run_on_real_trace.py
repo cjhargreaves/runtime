@@ -1,6 +1,6 @@
 """Run the runtime (monitor + attribution) on a real captured A100 trace.
 
-Unit tests (tests/test_runtime_on_trace.py) prove the algorithms are correct on
+Unit tests (tests/optimizer/test_runtime_on_trace.py) prove the algorithms are correct on
 synthetic inputs. This proves they *run on real GPU data*: it captures a live
 CUDA workload via the CUPTI tracer, derives a residual per kernel as its
 deviation from that kernel's own median duration, and feeds the real residual

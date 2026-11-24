@@ -3,7 +3,7 @@
 # nsys / torch.profiler, then diff headroom numbers.
 #
 # Requires a GPU box with CUDA, nsys, and a torch+CUDA env. The synthetic
-# unit-test parity (tests/test_importers.py::test_parity_metrics_and_headroom)
+# unit-test parity (tests/importers/test_importers.py::test_parity_metrics_and_headroom)
 # stands in until this is run.
 set -euo pipefail
 

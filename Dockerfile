@@ -44,7 +44,7 @@ COPY benchmarks ./benchmarks
 COPY tests ./tests
 COPY docs ./docs
 COPY scripts ./scripts
-# tests/test_deploy_manifests.py validates the manifests and the Dockerfiles'
+# tests/core/test_deploy_manifests.py validates the manifests and the Dockerfiles'
 # non-root USER; without these the image's CMD (verify_infra.sh -> pytest)
 # fails those checks.
 COPY deploy ./deploy

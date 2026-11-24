@@ -60,7 +60,7 @@ be a hand-wave.
 
 ## 3. What the real data actually contains
 
-Pinned in `tests/test_traffic.py`, measured not assumed:
+Pinned in `tests/traffic/test_traffic.py`, measured not assumed:
 
 | | BurstGPT_1 slice | BurstGPT_3 slice | Mooncake slice |
 |---|---|---|---|
@@ -204,10 +204,10 @@ for both adapters.
 ## 8. The check
 
 ```bash
-python -m pytest tests/test_traffic.py -q
+python -m pytest tests/traffic/test_traffic.py -q
 ```
 
-The assertions live in `tests/test_traffic.py`; CI runs the same file.
+The assertions live in `tests/traffic/test_traffic.py`; CI runs the same file.
 
 ## 9. Not in v1, and why
 

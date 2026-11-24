@@ -1005,7 +1005,7 @@ Expected results:
 **Checking the catalogue entry:**
 
 ```
-cd /Users/cjh/Work/GitM/runtime && .venv/bin/python -m pytest tests/test_moe_graph.py tests/test_glm_graph.py -q
+cd /Users/cjh/Work/GitM/runtime && .venv/bin/python -m pytest tests/planner/test_moe_graph.py tests/planner/test_glm_graph.py -q
 cd /Users/cjh/Work/GitM/runtime && .venv/bin/python -c "from gitm.planner.model_catalogue import load_spec; from gitm.planner.moe_graph import model_weight_bytes, kv_bytes_per_token; s = load_spec('deepseek-v4.1-flash'); print(model_weight_bytes(s), kv_bytes_per_token(s), [s.attention_kind(i) for i in (0, 2, 20, 40)])"
 ```
 

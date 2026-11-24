@@ -5,8 +5,8 @@ Base: runtime main `bbc6c07587cece4dfa42ef6a282bcb253fc2a942`.
 ## Local verification
 
 ```bash
-python -m pytest tests/test_vllm_engine_record.py tests/test_vllm_stats_v1.py \
-  tests/test_predict_graph_from_engine.py tests/test_gpu_detect.py
+python -m pytest tests/loop/test_vllm_engine_record.py tests/tracer/test_vllm_stats_v1.py \
+  tests/loop/test_predict_graph_from_engine.py tests/planner/test_gpu_detect.py
 # Match .github/workflows/tests.yml (a newer Ruff no longer checks UP038).
 ruff --version  # 0.12.11
 ruff check .
@@ -80,9 +80,9 @@ Changes addressing Sebastian's review, made on top of `089f5a6`:
 Re-run on this branch with Python 3.11:
 
 ```bash
-PYTHONPATH=. python -m pytest tests/test_vllm_engine_record.py \
-  tests/test_vllm_stats_v1.py tests/test_predict_graph_from_engine.py \
-  tests/test_gpu_detect.py -q -o addopts=''
+PYTHONPATH=. python -m pytest tests/loop/test_vllm_engine_record.py \
+  tests/tracer/test_vllm_stats_v1.py tests/loop/test_predict_graph_from_engine.py \
+  tests/planner/test_gpu_detect.py -q -o addopts=''
 ruff --version   # 0.12.11
 ruff check .
 ```

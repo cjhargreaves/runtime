@@ -10,7 +10,7 @@ capture-time node map) and cupti_inject.c. Both with -Wall -Wextra -Werror.
 
 Compiler: $CC, cc/gcc/clang, else ``python -m ziglang cc`` (``pip install
 ziglang``). Point GITM_ROCM_INCLUDE / GITM_CUDA_INCLUDE at ``--keep`` trees to
-run the compile tests in tests/test_*_collector_contract.py.
+run the compile tests in tests/telemetry/test_*_collector_contract.py.
 """
 
 from __future__ import annotations

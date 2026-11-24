@@ -10,7 +10,7 @@ Code: `gitm/experiment/`. Fixture: `tests/fixtures/experiment/kv_fp8_local.yaml`
 
 ```bash
 python -m gitm.experiment validate <contract.yaml> [...]   # exit 0 = all valid
-python -m pytest tests/test_experiment_contract.py -q
+python -m pytest tests/optimizer/test_experiment_contract.py -q
 ```
 
 The test suite runs the fixture from contract validation through the evaluator

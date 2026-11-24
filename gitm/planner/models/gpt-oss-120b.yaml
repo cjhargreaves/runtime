@@ -18,7 +18,7 @@
 # The overrides below at least put those ops on the right compute peak. The
 # code change that removes the compromise is a per-op stored dtype (or an
 # expert_dtype) consumed by model_weight_bytes, _emit_moe, _emit_full_attention
-# and emit_lm_head — see tests/test_catalogue_gqa_moe_new.py.
+# and emit_lm_head — see tests/planner/test_catalogue_gqa_moe_new.py.
 
 name: openai/gpt-oss-120b
 family: hybrid

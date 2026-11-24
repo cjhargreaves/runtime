@@ -33,7 +33,7 @@ Use Python 3.10+ with the project dependencies and pytest installed. From the re
 ```text
 python -m scripts.reconcile_cross_architecture_k3
 python -m scripts.cross_architecture_memory
-python -m pytest tests/test_tiered_memory.py tests/test_backend_report.py tests/test_prediction_semantics.py tests/test_cross_architecture_memory.py tests/test_cross_architecture_gap_fixes.py
+python -m pytest tests/planner/test_tiered_memory.py tests/planner/test_backend_report.py tests/planner/test_prediction_semantics.py tests/planner/test_cross_architecture_memory.py tests/planner/test_cross_architecture_gap_fixes.py
 python docs/cross-architecture/sources/arshia/deliverable-2-v32-decode-ceiling/v32_sn_ceiling.py check
 ```
 

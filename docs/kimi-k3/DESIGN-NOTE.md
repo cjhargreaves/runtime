@@ -17,7 +17,7 @@ Reproduce:
 ```bash
 gitm plan kimi-k3 --gpu MI355X --batch 1  --kv-len 8192 --tp 8
 gitm plan kimi-k3 --gpu MI355X --batch 32 --kv-len 8192 --tp 8
-.venv/bin/python -m pytest tests/test_catalogue_kimi_k3.py
+.venv/bin/python -m pytest tests/planner/test_catalogue_kimi_k3.py
 ```
 
 ---
@@ -105,7 +105,7 @@ single-latent, so the cache is replicated across TP ranks; KDA state shards on h
 
 Shapes and dtypes from the six headers above, applied per layer kind (layer 0; KDA
 + MoE from layer 1; MLA + MoE from layer 3) to all 497,220 names in the weight map.
-`tests/test_catalogue_kimi_k3.py` re-derives each row from the header shapes and
+`tests/planner/test_catalogue_kimi_k3.py` re-derives each row from the header shapes and
 asserts the sum.
 
 | class | bytes | % |
@@ -246,7 +246,7 @@ where K3 has a **full-rank** `g_proj [12288, 7168]` (88.1M): 716.3 MB/layer agai
 | 4 | `routed_expert_hidden_size: int = 0` (0 = `hidden`), `latent_moe_norm: bool = False`. Experts use `lh` in `model_weight_bytes`, `per_expert_weights = 3*lh*inter`, `per_position_flops = 6*lh*inter`, `expert_pad_factor(ex, lh, inter, ...)`; `moe_permute` / `moe_combine` / EP all-to-all at `lh`; new `moe_latent_down` (before `act_quant`/permute) and `moe_latent_up` (after combine, + norm) nodes at `weight_dtype`; weights `+ n_sparse * 2*h*lh / tp`. Shared stays at `hidden` | glm_graph.py, deviation.py | entry drops the stand-ins (3072 / 2); +9.45 GB weights; correct pad at TP4/16; 2x-smaller EP traffic |
 | 5 | `attn_res_block_size: int = 0`. When set, emit an `attn_res` node twice per layer: bytes `rows * (nb+1) * h * aw` + output, FLOPs `~6 * rows * (nb+1) * h`, `nb = layer // block + {0, 1}`; mark `estimated` (engine layout unknown) | glm_graph.py | +0.05 % decode, ~+2 % prefill |
 | 6 | `spec_from_hf_config`: build `layer_types` from `linear_attn_config.kda_layers` when `layer_types` is absent, **with the offset chosen by `model_type`** (`kimi_linear` 1-based; GLM-5.3 provides `layer_types` 0-based), and validate both lists partition `range(n_layers)`. Read `routed_expert_hidden_size`, `latent_moe_use_norm`, `mla_use_output_gate`, `use_full_rank_gate`, `attn_res_block_size` | glm_graph.py | the HF-config path stops pricing K3 as 93 x MLA |
-| 7 | Tests: K3 weight bytes within 0.01 % of `total_size` minus vision; KV rate 27,648; fixed state 449.4 MB; node counts (69 `linattn_recurrent`, 24 `attn_score_value`, 92 `moe_latent_down`); byte-identical graphs for every existing `glm_moe_dsa` entry with the new fields at default | tests/test_glm_graph.py | regression guard |
+| 7 | Tests: K3 weight bytes within 0.01 % of `total_size` minus vision; KV rate 27,648; fixed state 449.4 MB; node counts (69 `linattn_recurrent`, 24 `attn_score_value`, 92 `moe_latent_down`); byte-identical graphs for every existing `glm_moe_dsa` entry with the new fields at default | tests/planner/test_glm_graph.py | regression guard |
 
 After 1-4, `model_weight_bytes` for K3 = 1,560,860,324,864 − vision/projector
 (894,717,952) − norms/attn_res/bias/F32 residue (~32 MB) ≈ **−0.06 %**, and batch-1

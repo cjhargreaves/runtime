@@ -1001,7 +1001,7 @@ convention) and the S1 histogram readback (**low**, a hypothesis).
 ### A.1 — Archetype `Ls,sh`, 57 layers (shared indexer + MoE)
 
 Read straight off the graph, in issue order — every row is a `PredictedNode` at
-this shape, and `tests/test_glm_graph.py::test_layer_lowers_to_the_documented_node_sequence`
+this shape, and `tests/planner/test_glm_graph.py::test_layer_lowers_to_the_documented_node_sequence`
 pins this exact sequence so the code cannot drift from the table.
 
 **Three op names repeat** (`rms_norm` ×2, `act_quant` ×2, `moe_router` ×2): one

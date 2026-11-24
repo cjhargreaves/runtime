@@ -769,7 +769,7 @@ cd /Users/cjh/Work/GitM/runtime && .venv/bin/python -c "from gitm.planner.model_
 Run the catalogue-touching tests:
 
 ```bash
-cd /Users/cjh/Work/GitM/runtime && .venv/bin/python -m pytest tests/test_glm_graph.py tests/test_moe_graph.py tests/test_catalog_unify.py -q
+cd /Users/cjh/Work/GitM/runtime && .venv/bin/python -m pytest tests/planner/test_glm_graph.py tests/planner/test_moe_graph.py tests/agents/test_catalog_unify.py -q
 ```
 
 Re-count the tensors behind §1's verification. Set `D` to the folder holding the

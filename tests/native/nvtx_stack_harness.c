@@ -1,6 +1,6 @@
 /* Drives cupti_core.c's NVTX range stack and node naming through on_callback,
  * with the CUPTI/CUDA entry points it links against stubbed out. Built and run
- * by tests/test_graph_identity_emitters.py when a C compiler and CUDA headers
+ * by tests/telemetry/test_graph_identity_emitters.py when a C compiler and CUDA headers
  * are available. Exit status 0 = all checks passed. */
 #ifdef _WIN32 /* the harness also runs on Windows dev boxes; buffers are not exercised */
 #include <malloc.h>

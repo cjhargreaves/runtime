@@ -272,7 +272,7 @@ checkable by kernel name in the report.
 
 **What the run can detect** (simulated at this scale: baseline = roofline ÷ 0.7
 + 1 µs, 3 reps, 1% noise on the control op, 300 runs per row;
-`tests/test_separation.py` pins the key rows):
+`tests/optimizer/test_separation.py` pins the key rows):
 
 | rep-to-rep noise | pure `k` = 0.55 | `k` = 0.55 + `m` = 1.5 µs | pure `m` = 1.5 µs | nothing |
 |---|---|---|---|---|
@@ -309,7 +309,7 @@ first windows show noise above 1%, add reps before trusting a "no effect".
 
 ## 8. Validated on CPU
 
-`tests/test_separation.py` (22 tests) runs the rule on synthetic traces from
+`tests/optimizer/test_separation.py` (22 tests) runs the rule on synthetic traces from
 `gitm/optimizer/mechanism_fixtures.py`, through the same per-window reduction as
 the hardware analysis. The baseline carries a 5 µs fixed cost, so the
 roofline-intercept test (`b > 0`) would be fooled; this rule is not. These

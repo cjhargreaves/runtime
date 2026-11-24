@@ -1,5 +1,5 @@
 # Wiring fixture for the experiment contract. It runs against a deterministic
-# fake engine in tests/test_experiment_contract.py. It is NOT a hardware result:
+# fake engine in tests/optimizer/test_experiment_contract.py. It is NOT a hardware result:
 # nothing here was measured on a GPU.
 schema_version: gitm.experiment.contract/v1
 candidate_id: fixture-kv-cache-fp8

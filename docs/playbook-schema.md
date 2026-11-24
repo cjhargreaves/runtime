@@ -13,7 +13,7 @@ worked rows in `tests/fixtures/playbook/examples.json`.
 > §5 says exactly what would change it.
 
 ```bash
-python -m pytest tests/test_playbook.py -q
+python -m pytest tests/traffic/test_playbook.py -q
 python -m gitm.playbook --show     tests/fixtures/playbook/examples.json
 python -m gitm.playbook --distance tests/fixtures/playbook/examples.json ex1-… ex2-…
 python -m gitm.playbook --lookup   tests/fixtures/playbook/examples.json ex1-…

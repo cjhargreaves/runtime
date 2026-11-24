@@ -293,7 +293,7 @@ def _write_torch_gz(path: Path, events: list[dict]) -> None:
 
     ``gzip.open`` stamps the current time into the 4-byte mtime header field, and
     the generator re-runs on every pytest session (see the session fixture in
-    tests/test_importers.py). The compressed body is identical every time, but that
+    tests/importers/test_importers.py). The compressed body is identical every time, but that
     header is not — so the checked-in fixture showed up modified in ``git status``
     after any test run, and got swept into unrelated commits. ``mtime=0`` and an
     empty stored filename make the output a pure function of the events.
@@ -311,7 +311,7 @@ def _parity_events() -> list[tuple]:
     Returns list of (kind, start_ns, end_ns, stream, name_or_bytes, extra).
     """
     # Two non-overlapping 50us kernels + one 5us memcpy in the gap + wall 200us.
-    # Matches the spirit of tests/test_metrics.py.
+    # Matches the spirit of tests/optimizer/test_metrics.py.
     return [
         ("kernel", 0, 50_000, 0, "gemm_a", {"grid": (128, 1, 1), "block": (64, 1, 1)}),
         ("kernel", 100_000, 150_000, 0, "gemm_b", {"grid": (128, 1, 1), "block": (64, 1, 1)}),

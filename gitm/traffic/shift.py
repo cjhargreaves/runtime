@@ -37,7 +37,7 @@ would need to be conditioned on the window's request count, not its span. It doe
 joint distribution of input and output length. Two traces with the same marginals and
 a different input/output pairing look identical here. The default threshold is a
 starting point, not a calibrated value: it has to be set from real traffic. Validated
-on synthetic replays only (tests/test_traffic_shift.py).
+on synthetic replays only (tests/traffic/test_traffic_shift.py).
 """
 
 from __future__ import annotations

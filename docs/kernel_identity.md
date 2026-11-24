@@ -10,7 +10,7 @@ This is a name *guess*, not an identity, and it fails silently on exactly the
 kernels that matter most: bare cuBLAS/cutlass GEMMs (e.g.
 `ampere_fp16_s16816gemm_fp16_128x128_...`) carry no projection tag in their
 name at all. Confirmed against a real vLLM/L4/CUPTI trace
-(`tests/test_deviation_alignment.py::test_classify_op_matches_real_vllm_kernel_names`):
+(`tests/optimizer/test_deviation_alignment.py::test_classify_op_matches_real_vllm_kernel_names`):
 these are ~35% of launches, reused identically across qkv/out/gate_up/down/
 lm_head, and land as `<unmodeled>` — every departure on the dominant GEMM cost
 is invisible to the deviation monitor. It's also why `KernelResidual.layer` is
@@ -142,7 +142,7 @@ carry instead of always `None`.
 | Piece | Testable here (no GPU) |
 |---|---|
 | `KernelEvent.range_op`/`range_layer` schema fields | Yes |
-| `correlate_kernels_to_ranges()` — synthetic RUNTIME/MARKER dicts | Yes — extend `tests/test_deviation_alignment.py`'s `_k()` helper |
+| `correlate_kernels_to_ranges()` — synthetic RUNTIME/MARKER dicts | Yes — extend `tests/optimizer/test_deviation_alignment.py`'s `_k()` helper |
 | Pairing fallback logic in `deviation.py`/`monitor.py` | Yes |
 | CUPTI shim RUNTIME/MARKER activity kinds | No — needs CUDA toolkit + GPU |
 | NVTX forward-hook instrumentation, in-process | No — needs `torch`+CUDA to actually exercise, but the hook logic itself can be written and reviewed here |

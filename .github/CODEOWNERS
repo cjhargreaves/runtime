@@ -8,21 +8,15 @@
 /docs/collector_counter_map.md @pamquartson
 /docs/kimi_mi355x_collector_bringup.md @pamquartson
 /scripts/check_collectors.py @pamquartson
-/tests/test_collector_counter_map.py @pamquartson
-/tests/test_rocm_collector_contract.py @pamquartson
+/tests/telemetry/ @pamquartson
 
 # Ceilings and calibration. The rest of /gitm/planner/ stays with the default
-# owner until that directory is split. Tracer and docs/cross-architecture/
-# also stay with the default owner for now.
+# owner until that directory is split; its tests all go to Yiming already.
+# Tracer and docs/cross-architecture/ also stay with the default owner for now.
 /gitm/planner/roofline.py @ymlei
 /gitm/planner/calibrate_peaks.py @ymlei
 /docs/peak_calibration.md @ymlei
-/tests/test_calibrate_peaks.py @ymlei
-/tests/test_planner_roofline.py @ymlei
-# From PR #280 (not on main yet). More specific than the telemetry/collector
-# lines above, so the last match sends these to Yiming.
+/tests/planner/ @ymlei
 /gitm/telemetry/calibration.py @ymlei
 /deploy/collector/calibration/ @ymlei
 /deploy/collector/calibration_records.sql @ymlei
-# Same PR. Not under a collector path, so without this line it stays with the default owner.
-/tests/test_calibration.py @ymlei

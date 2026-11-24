@@ -8,7 +8,7 @@ shape of the traffic changes over the run in ways the traffic-distance metric (E
 
 The result is an ordinary canonical trace: ``write_timed_trace`` turns it into the JSONL the
 harness replays. Nothing here talks to an engine, and nothing has been replayed on K2.6 / H200;
-what is checked (``tests/test_traffic_varying.py``) is that the metric calls the right stretches
+what is checked (``tests/traffic/test_traffic_varying.py``) is that the metric calls the right stretches
 different and the matching stretches the same.
 
 Everything is seeded; the same ``seed`` and phases give the same trace, and

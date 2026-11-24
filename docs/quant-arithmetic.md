@@ -1,6 +1,6 @@
 # Quantisation arithmetic in the planner
 
-This note is the derivation behind `gitm/planner/roofline.py`'s format and execution tables. It covers bytes per parameter, how a stored format executes on each SKU, ridge points and knees, and temporary traffic. The last three sections reproduce two existing design notes against the code: the Kimi K2.6 NVFP4 case and `docs/glm-5.2/DESIGN-NOTE.md`. Where a note was wrong, the discrepancy is resolved with evidence and pinned by a test in `tests/test_quant_arithmetic.py`.
+This note is the derivation behind `gitm/planner/roofline.py`'s format and execution tables. It covers bytes per parameter, how a stored format executes on each SKU, ridge points and knees, and temporary traffic. The last three sections reproduce two existing design notes against the code: the Kimi K2.6 NVFP4 case and `docs/glm-5.2/DESIGN-NOTE.md`. Where a note was wrong, the discrepancy is resolved with evidence and pinned by a test in `tests/planner/test_quant_arithmetic.py`.
 
 Every engine fact is read from vLLM v0.19.1 (commit `b1388b1f`), the version the K2.6 case pinned, unless the passage says it was re-read at vLLM v0.29.0 (commit `98dff2a8`) and AITER v0.1.19 (commit `31350226`). Engine paths are relative to `vllm/model_executor/layers/` unless they start with `vllm/`. Other CDNA4 facts are read from the AITER tag vLLM's ROCm image pins (`docker/Dockerfile.rocm_base:12`, v0.1.10.post2, commit `c3708fb`) and its composable_kernel submodule (`7b18f5f`); those paths start with `aiter/` or `ck/`.
 
@@ -165,7 +165,7 @@ On B200 at the 8 TB/s of #127 the GLM entries priced 0.2% to 2.2% faster than be
 ## Reproduce
 
 ```bash
-python -m pytest tests/test_quant_arithmetic.py tests/test_hypotheses.py
+python -m pytest tests/planner/test_quant_arithmetic.py tests/agents/test_hypotheses.py
 gitm plan kimi-k2.6 --gpu H200 --batch 32 --kv-len 8192 --tp 8 --workspace-gb 4.5
 gitm plan kimi-k2.6 --gpu H200 --batch 32 --kv-len 8192 --tp 8 --kv-cache-dtype bf16
 gitm plan glm-5.2-fp8 --gpu H200 --batch 32 --kv-len 8192 --tp 8 --ep 8
