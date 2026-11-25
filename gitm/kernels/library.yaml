@@ -94,7 +94,11 @@ interventions:
     summary: Sweep concurrent-sequence concurrency relative to whatever this
       engine already allows (not one hardcoded 256) to raise decode concurrency.
     knob: max_num_seqs
-    value: 256  # offline/predict-only fallback when there's no live engine to scale
+    # Offline/predict-only fallback when there's no live engine to scale. Not vLLM's
+    # default: 0.31 picks it by GPU, 1024 on H100/H200/B200 and 256 on A100 and smaller
+    # (EngineArgs._set_default_max_num_seqs_and_batched_tokens_args). With a live engine
+    # the grid scales off the real value.
+    value: 256
     value_multiplier_grid: *sweep_grid
     whole_step: true  # concurrency lever: touches every op's batch dim
     expected_delta_mean: 0.04
