@@ -1,0 +1,88 @@
+name: Collector tests (C++)
+
+# Build the C++ collector and run its Catch2 suite through CTest. CPU only: the
+# DCGM GPU source is left out of the build (GITM_WITH_DCGM=OFF), so GPU code is
+# exercised through the fake source. The [.bench] cases are hidden by Catch2 and
+# are not registered with CTest, so they do not run here.
+#
+# Manual only: Actions > "Collector tests (C++)" > Run workflow, or
+#   gh workflow run collector-tests.yml --ref <branch>
+# The button appears once this file is on the default branch.
+on:
+  workflow_dispatch:
+
+# A newer run on the same branch supersedes the one in flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp-tests:
+    # 24.04 matches the collector Dockerfile's build image.
+    runs-on: ubuntu-24.04
+    # Several tests exercise timeouts and dead endpoints; one that hangs past
+    # ctest's own limit should not bill the 6-hour default.
+    timeout-minutes: 20
+    # Nothing here writes to the repo, and the configure step runs build
+    # scripts fetched from GitHub, so the token is read-only and checkout does
+    # not leave it in .git/config.
+    permissions:
+      contents: read
+
+    # The database tests need Postgres with the collector schema. Same image and
+    # credentials as deploy/collector/docker-compose.yml, so the tests' default
+    # GITM_PG_URL would also work.
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: gitm
+          POSTGRES_USER: gitm
+          POSTGRES_PASSWORD: gitm_dev
+        ports:
+          - 5432:5432
+        # -h 127.0.0.1: the server the image runs while it creates the database
+        # listens only on the socket, so a TCP check waits for the real one.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U gitm -d gitm"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The compiler, CMake and git (for FetchContent) are already on the runner.
+      - name: Install libcurl and libpq
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libcurl4-openssl-dev libpq-dev
+
+      # psql inside the service container, so the client matches the server.
+      - name: Apply the collector schema
+        run: docker exec -i ${{ job.services.postgres.id }} psql -v ON_ERROR_STOP=1 -U gitm -d gitm < deploy/collector/schema.sql
+
+      - name: Configure
+        run: cmake -S collector -B collector/build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGITM_WITH_DCGM=OFF
+
+      # Builds gitm-collector as well as collector_tests, so a break in main.cpp
+      # fails here even though no test links it.
+      - name: Build
+        run: cmake --build collector/build -j "$(nproc)"
+
+      # The README's test command. A database test that cannot reach Postgres
+      # is skipped, not failed, so a green run could hide an untested writer.
+      # With the service above every database test must run, and any skip
+      # fails the job.
+      - name: Run tests
+        shell: bash
+        env:
+          GITM_PG_URL: postgresql://gitm:gitm_dev@localhost:5432/gitm
+        run: |
+          ctest --test-dir collector/build --timeout 60 --output-on-failure --no-tests=error | tee ctest.log
+          if grep -F -e '***Skipped' -e '(Skipped)' ctest.log; then
+            echo "::error::Tests were skipped; the database tests could not reach Postgres at $GITM_PG_URL"
+            exit 1
+          fi
