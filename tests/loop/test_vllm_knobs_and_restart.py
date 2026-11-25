@@ -8,10 +8,12 @@ still in progress — #4 (hot-swap vs restart-apply) and #2 (stats → attributi
 from __future__ import annotations
 
 import re
+import types
 
 import numpy as np
 import pytest
 
+from gitm.engines.interface import Batch, Knob, RunResult, SleepableEngine
 from gitm.kernels.spec import InterventionSpec
 from gitm.optimizer.apply import (
     LiveEngineApplicator,
@@ -250,6 +252,17 @@ class _TpsEngine:
         self.scheduler_config = _SchedCfg()
         self._tps = tps
 
+    def live_range(self, knob):
+        return None
+
+    def set_live(self, values):
+        if values:
+            raise ValueError(f"fake changes nothing live: {sorted(values)}")
+        return {}
+
+    def stop(self):
+        pass
+
 
 def _tps_of(e):
     return e._tps
@@ -301,10 +314,10 @@ def test_restart_apply_rolls_back_to_original_engine_on_regression():
 class _ShutEngine(_TpsEngine):
     def __init__(self, tps: float):
         super().__init__(tps)
-        self.shutdown_calls = 0
+        self.stop_calls = 0
 
-    def shutdown(self):
-        self.shutdown_calls += 1
+    def stop(self):
+        self.stop_calls += 1
 
 
 def test_parallel_restart_kept_candidate_releases_old_engine():
@@ -330,20 +343,20 @@ def test_parallel_restart_kept_candidate_releases_old_engine():
     assert res.applied and not res.rolled_back
     # Released at the keep itself — not deferred to a next candidate that a
     # last-candidate win would never get.
-    assert e0.shutdown_calls == 1
-    assert app.engine is e1 and e1.shutdown_calls == 0
+    assert e0.stop_calls == 1
+    assert app.engine is e1 and e1.stop_calls == 0
 
     res = apply_intervention(_spec("block_size", 32), app, min_keep_delta=0.0)
     assert res.rolled_back
     assert built_from == [e0, e1]  # the winner is the next baseline
-    assert e2.shutdown_calls == 1  # rollback drops the losing candidate...
-    assert app.engine is e1 and e1.shutdown_calls == 0  # ...and keeps the winner
-    assert e0.shutdown_calls == 1  # never released twice
+    assert e2.stop_calls == 1  # rollback drops the losing candidate...
+    assert app.engine is e1 and e1.stop_calls == 0  # ...and keeps the winner
+    assert e0.stop_calls == 1  # never released twice
 
 
 def test_engine_release_failure_is_warned_not_swallowed():
     class Broken(_TpsEngine):
-        def shutdown(self):
+        def stop(self):
             raise RuntimeError("rank 3 did not exit")
 
     e0 = Broken(100.0)
@@ -359,10 +372,10 @@ def test_serial_restart_releases_baseline_before_building_candidate():
     class Engine(_TpsEngine):
         def __init__(self, tps: float):
             super().__init__(tps)
-            self.shutdown_called = False
+            self.stopped = False
 
-        def shutdown(self):
-            self.shutdown_called = True
+        def stop(self):
+            self.stopped = True
 
     baseline = Engine(100.0)
     restored = Engine(100.0)
@@ -370,7 +383,7 @@ def test_serial_restart_releases_baseline_before_building_candidate():
 
     def restart_fn(old, knob_values):
         assert old is baseline
-        assert old.shutdown_called
+        assert old.stopped
         events.append("restart:" + ",".join(f"{k}={v}" for k, v in knob_values.items()))
         return Engine(50.0)
 
@@ -515,26 +528,76 @@ class _SchedCfg64:
     max_num_seqs = 64  # 2/64 occupancy => under-filled-batch cause fires
 
 
-class _FullEngine:
-    """Fake engine exposing scheduler stats and a restartable max_num_seqs."""
+_BATCH = Batch(prompts=["Benchmark decode prompt 0."], output_tokens=[16])
 
-    def __init__(self, max_num_seqs: int = 64):
+
+class _FullEngine:
+    """Fake engine exposing scheduler stats and a restartable max_num_seqs.
+
+    Throughput is max_num_seqs tokens a second, read off the batch it runs.
+    """
+
+    traced = False
+    labelled = False
+
+    def __init__(self, config=None):
+        self.config = dict(config or {})
         self.model_config = _ModelCfgBf16()
         self.scheduler = [_LowOccScheduler()]
         self.scheduler_config = _SchedCfg64()
-        self.scheduler_config.max_num_seqs = max_num_seqs
-        self.gitm_throughput_fn = lambda e: float(e.scheduler_config.max_num_seqs)
-        self.gitm_restart_fn = self._restart
+        self.scheduler_config.max_num_seqs = int(self.config.get("max_num_seqs", 64))
         self.shut_down = False
 
-    def shutdown(self):
+    def stop(self):
         self.shut_down = True
 
     def get_num_unfinished_requests(self):
         return 2
 
-    def _restart(self, _old_engine, knob_values):
-        return _FullEngine(max_num_seqs=int(knob_values.get("max_num_seqs", 64)))
+    def live_range(self, knob):
+        return None
+
+    def set_live(self, values):
+        if values:
+            raise ValueError(f"fake changes nothing live: {sorted(values)}")
+        return {}
+
+    def reset_prefix_cache(self):
+        pass
+
+    def tokens_per_second(self):
+        return self.scheduler_config.max_num_seqs
+
+    def run(self, batch):
+        assert batch is _BATCH
+        return RunResult(tokens=self.tokens_per_second(), wall_s=1.0)
+
+
+class _FullKind:
+    """Launches one fake engine type from the config it is handed."""
+
+    name = "fake"
+    metric_keys: dict = {}
+
+    def __init__(self, engine_type=_FullEngine):
+        self.engine_type = engine_type
+
+    def base_config(self):
+        return {}
+
+    def knob(self, name):
+        return Knob(name=name, default=None)
+
+    def merge(self, config, knobs):
+        return {**config, **knobs}
+
+    def rejects(self, engine, knobs):
+        from gitm.engines.vllm import VLLMKind
+
+        return VLLMKind.rejects(self, types.SimpleNamespace(llm=engine), knobs)
+
+    def launch(self, config, *, traced=False, labels=True):
+        return self.engine_type(dict(config))
 
 
 def test_run_loop_scheduler_stats_feed_attribution_and_claims(tmp_path, monkeypatch):
@@ -559,8 +622,8 @@ def test_run_loop_scheduler_stats_feed_attribution_and_claims(tmp_path, monkeypa
     # Non-expiring budget: max_num_seqs_dynamic ranks low and this asserts it's
     # reached + kept; a short wall-clock would make that racy under load (loop
     # is budget-bounded).
-    cfg = LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
-                     scratch=str(tmp_path), top_n_interventions=50)
+    cfg = LoopConfig(engine=engine, kind=_FullKind(), batch=_BATCH, workload="vllm-decode",
+                     budget="24h", scratch=str(tmp_path), top_n_interventions=50)
     out = run_loop(cfg)
 
     run_dir = Path(out["run_dir"])
@@ -598,7 +661,8 @@ def test_run_loop_vetoes_library_lever_with_unmet_prerequisite(tmp_path, monkeyp
     monkeypatch.setattr(loop, "sync_device", lambda: None)
 
     # _FullEngine has no enable_expert_parallel and no enable_dbo.
-    out = run_loop(LoopConfig(engine=_FullEngine(), workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=_FullEngine(), kind=_FullKind(), batch=_BATCH,
+                              workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), top_n_interventions=50))
 
     report = out["report_md"]
@@ -642,10 +706,9 @@ def test_run_loop_vetoes_flashinfer_on_an_mla_model(tmp_path, monkeypatch, use_m
     monkeypatch.setattr(loop, "load_library", lambda workload=None: [flashinfer])
     monkeypatch.setattr(loop, "apply_intervention", recording_apply)
 
-    engine = _FullEngine()
-    engine.model_config.use_mla = use_mla
-    out = run_loop(LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
-                              scratch=str(tmp_path)))
+    monkeypatch.setattr(_ModelCfgBf16, "use_mla", use_mla, raising=False)
+    out = run_loop(LoopConfig(engine=_FullEngine(), kind=_FullKind(), batch=_BATCH,
+                              workload="vllm-decode", budget="24h", scratch=str(tmp_path)))
 
     vetoed = "fi (attention_backend=FLASHINFER refused: 'use_mla' is on)" in out["report_md"]
     assert vetoed is use_mla
@@ -662,20 +725,15 @@ class _ExpertParallelEngine(_FullEngine):
     """_FullEngine whose MoE flags only a restart can change. Each flag on adds
     throughput, so the A/B keeps whichever lever turns one on."""
 
-    def __init__(self, *, enable_expert_parallel: bool = False, enable_eplb: bool = False):
-        super().__init__()
+    def __init__(self, config=None):
+        super().__init__(config)
         self.parallel_config = _ParallelCfg(
-            enable_expert_parallel=enable_expert_parallel, enable_eplb=enable_eplb)
-        self.gitm_throughput_fn = lambda e: (
-            64.0 + 8.0 * e.parallel_config.enable_expert_parallel
-            + 4.0 * e.parallel_config.enable_eplb)
+            enable_expert_parallel=bool(self.config.get("enable_expert_parallel", False)),
+            enable_eplb=bool(self.config.get("enable_eplb", False)))
 
-    def _restart(self, old_engine, knob_values):
-        pc = old_engine.parallel_config
-        return _ExpertParallelEngine(
-            enable_expert_parallel=bool(
-                knob_values.get("enable_expert_parallel", pc.enable_expert_parallel)),
-            enable_eplb=bool(knob_values.get("enable_eplb", pc.enable_eplb)))
+    def tokens_per_second(self):
+        return (64 + 8 * self.parallel_config.enable_expert_parallel
+                + 4 * self.parallel_config.enable_eplb)
 
 
 def test_run_loop_prerequisite_reads_the_engine_a_kept_restart_left(tmp_path, monkeypatch):
@@ -719,11 +777,12 @@ def test_run_loop_prerequisite_reads_the_engine_a_kept_restart_left(tmp_path, mo
     monkeypatch.setattr(loop, "apply_intervention", recording_apply)
 
     engine = _ExpertParallelEngine()
-    out = run_loop(LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=engine, kind=_FullKind(_ExpertParallelEngine),
+                              batch=_BATCH, workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path)))
 
     report = out["report_md"]
-    assert applied == ["ep_on", "eplb_on"]
+    assert applied == ["ep_on", "eplb_on", "final_check"]
     assert "eplb_on (prerequisite" not in report
     # The restart behind ep_on was kept, and cfg.engine itself never changed.
     assert report.count("via restart") >= 1
@@ -805,7 +864,8 @@ def test_run_loop_survives_dr_failure_and_records_granger_status(tmp_path, monke
     monkeypatch.setattr(loop, "sync_device", lambda: None)
     monkeypatch.setattr(loop, "attribute_dr", dr_without_statsmodels)
 
-    out = run_loop(LoopConfig(engine=_FullEngine(), workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=_FullEngine(), kind=_FullKind(), batch=_BATCH,
+                              workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), top_n_interventions=3))
 
     residuals = json.loads((Path(out["run_dir"]) / "residuals.json").read_text())
@@ -961,35 +1021,38 @@ class _SleepEngine(_FullEngine):
     def __init__(self, max_num_seqs: int = 64, *, log: dict | None = None,
                  free: float | None = None, fail_builds: int = 0,
                  host: tuple[int, int] | None = None):
-        super().__init__(max_num_seqs)
+        super().__init__({"max_num_seqs": max_num_seqs, "enable_sleep_mode": True,
+                          "gpu_memory_utilization": 0.9})
         self.log = log if log is not None else {"builds": 0, "fail_builds": fail_builds,
                                                 "events": [], "engines": []}
         self.log["engines"].append(self)
         self.asleep = False
-        self.gitm_llm_kwargs = {"enable_sleep_mode": True, "gpu_memory_utilization": 0.9}
-        self.gitm_throughput_fn = self._measure
-        self.gitm_baseline_restart_fn = self._rebuild_baseline
         self._free = free
-        if free is not None:
-            self.gitm_free_gpu_fraction_fn = lambda e, values=None: e._free
         self._host = host
-        if host is not None:
-            self.gitm_sleep_host_room_fn = lambda e: e._host
 
-    def _measure(self, e):
-        assert not e.asleep and not e.shut_down, "measured an engine that is not live"
-        return float(e.scheduler_config.max_num_seqs)
+    def run(self, batch):
+        assert not self.asleep and not self.shut_down, "measured an engine that is not live"
+        return super().run(batch)
 
-    def sleep(self, level=1):
-        assert level == 1
+    def sleep(self):
+        if self.traced:
+            raise ValueError("a traced engine is built without sleep mode")
+        if not self.config.get("enable_sleep_mode"):
+            raise ValueError("the engine was not built with enable_sleep_mode=True")
         self.log["events"].append(("sleep", self.scheduler_config.max_num_seqs))
         self.asleep = True
 
-    def wake_up(self):
+    def wake(self):
         self.log["events"].append(("wake", self.scheduler_config.max_num_seqs))
         self.asleep = False
 
-    def shutdown(self):
+    def sleep_host_room(self):
+        return self._host
+
+    def free_gpu_fraction(self, knobs):
+        return self._free
+
+    def stop(self):
         self.log["events"].append(("shutdown", self.scheduler_config.max_num_seqs))
         self.shut_down = True
 
@@ -1010,9 +1073,26 @@ class _SleepEngine(_FullEngine):
         return [e for e in self.log["engines"] if not e.shut_down]
 
 
+class _SleepKind(_FullKind):
+    """Launches through the first engine's build counter, as its restarts do."""
+
+    def __init__(self, first):
+        self.first = first
+
+    def launch(self, config, *, traced=False, labels=True):
+        return self.first._build(int(config.get("max_num_seqs", 64)))
+
+
+def _batch_tps(engine):
+    engine.reset_prefix_cache()
+    result = engine.run(_BATCH)
+    return result.tokens / result.wall_s
+
+
 def _sleep_app(engine, mode="sleep_swap", **kw):
     return LiveEngineApplicator(
-        engine, throughput_fn=engine.gitm_throughput_fn, restart_fn=engine.gitm_restart_fn,
+        engine, throughput_fn=_batch_tps, restart_fn=engine._restart,
+        baseline_restart_fn=engine._rebuild_baseline,
         restart_mode=mode, force_restart=True, **kw)
 
 
@@ -1107,16 +1187,17 @@ def test_sleep_swap_proceeds_when_two_sleeping_engines_fit_in_host_memory():
 
 def test_sleep_swap_host_check_unreadable_leaves_it_to_the_sleep():
     base = _SleepEngine(64, host=None)
-    base.gitm_sleep_host_room_fn = lambda e: None
+    base.sleep_host_room = lambda: None
     app = _sleep_app(base)
     apply_intervention(_spec("max_num_seqs", 32), app, min_keep_delta=0.0)
     assert app.swap_log[0]["via"] == "sleep_swap"
 
     broken = _SleepEngine(64)
 
-    def _boom(e):
+    def _boom():
         raise OSError("no cgroup")
-    broken.gitm_sleep_host_room_fn = _boom
+
+    broken.sleep_host_room = _boom
     app = _sleep_app(broken)
     apply_intervention(_spec("max_num_seqs", 32), app, min_keep_delta=0.0)
     assert app.swap_log[0]["via"] == "sleep_swap"
@@ -1177,7 +1258,7 @@ def test_host_headroom_reads_a_cgroup_v1_memory_limit(tmp_path):
 
 def test_sleep_swap_falls_back_when_the_baseline_was_built_without_sleep_mode():
     base = _SleepEngine(64)
-    base.gitm_llm_kwargs["enable_sleep_mode"] = False
+    base.config["enable_sleep_mode"] = False
     app = _sleep_app(base)
     apply_intervention(_spec("max_num_seqs", 32), app, min_keep_delta=0.0)
 
@@ -1189,7 +1270,7 @@ def test_sleep_swap_falls_back_when_the_baseline_was_built_without_sleep_mode():
 def test_sleep_swap_falls_back_when_the_baseline_is_a_traced_engine():
     """A traced engine is built without sleep mode, so it is never put to sleep."""
     base = _SleepEngine(64)
-    base.gitm_traced = True
+    base.traced = True
     app = _sleep_app(base)
     apply_intervention(_spec("max_num_seqs", 32), app, min_keep_delta=0.0)
 
@@ -1245,7 +1326,7 @@ def test_sleep_swap_keep_after_a_baseline_round_wakes_the_candidate():
 def test_sleep_swap_releases_the_candidate_when_its_measurement_fails():
     base = _SleepEngine(64)
     app = _sleep_app(base)
-    real = base._measure
+    real = app._tps
 
     def flaky(e):
         if e is not base:
@@ -1266,7 +1347,7 @@ def test_sleep_swap_baseline_that_will_not_wake_is_lost_not_leaked():
     def broken_wake():
         raise RuntimeError("wake_up failed")
 
-    base.wake_up = broken_wake
+    base.wake = broken_wake
     app = _sleep_app(base)
     res = apply_intervention(_spec("max_num_seqs", 32), app, min_keep_delta=0.0)
 
@@ -1275,21 +1356,23 @@ def test_sleep_swap_baseline_that_will_not_wake_is_lost_not_leaked():
     assert base.live() == []
 
 
-def test_sleep_swap_goes_through_the_watchdog_hooks_and_a_timed_out_wake_is_lost():
+def test_sleep_swap_sleeps_and_wakes_through_the_engine_and_a_timed_out_wake_is_lost():
     from gitm.optimizer.apply import EngineTimeout
 
     base = _SleepEngine(64)
     calls = []
 
-    def bounded_sleep(e):
-        calls.append("sleep")
-        e.sleep(level=1)
+    real_sleep = base.sleep
 
-    def hung_wake(e):
+    def bounded_sleep():
+        calls.append("sleep")
+        real_sleep()
+
+    def hung_wake():
         calls.append("wake")
         raise EngineTimeout("engine wake-up ran past 900s")
 
-    base.gitm_sleep_fn, base.gitm_wake_fn = bounded_sleep, hung_wake
+    base.sleep, base.wake = bounded_sleep, hung_wake
     app = _sleep_app(base)
     res = apply_intervention(_spec("max_num_seqs", 32), app, min_keep_delta=0.0)
 
@@ -1303,10 +1386,10 @@ def test_sleep_swap_timed_out_sleep_falls_back_to_serial():
 
     base = _SleepEngine(64)
 
-    def hung_sleep(e):
+    def hung_sleep():
         raise EngineTimeout("engine sleep ran past 900s")
 
-    base.gitm_sleep_fn = hung_sleep
+    base.sleep = hung_sleep
     app = _sleep_app(base)
     apply_intervention(_spec("max_num_seqs", 32), app, min_keep_delta=0.0)
 
@@ -1345,7 +1428,7 @@ def test_flag_off_serial_is_unchanged():
     from gitm.optimizer.apply import resolve_restart_mode
 
     base = _SleepEngine(64)
-    assert resolve_restart_mode(base, None)[0] == "serial"
+    assert resolve_restart_mode(base, None, base._rebuild_baseline)[0] == "serial"
     app = _sleep_app(base, mode="serial")
     res = apply_intervention(_spec("max_num_seqs", 32), app, min_keep_delta=0.0)
 
@@ -1376,7 +1459,8 @@ def test_run_loop_sleep_swap_records_swaps_and_leaves_one_engine(tmp_path, monke
     monkeypatch.setenv("GITM_RESTART_MODE", "sleep_swap")
 
     engine = _SleepEngine()
-    cfg = LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
+    cfg = LoopConfig(engine=engine, kind=_SleepKind(engine), batch=_BATCH,
+                     workload="vllm-decode", budget="24h",
                      scratch=str(tmp_path), top_n_interventions=50)
     out = run_loop(cfg)
 
@@ -1405,18 +1489,19 @@ def test_sleep_swap_env_builds_every_engine_with_sleep_mode(tmp_path, monkeypatc
     monkeypatch.delenv("GITM_VLLM_SYNTHETIC", raising=False)
     monkeypatch.setenv("GITM_RESTART_MODE", "sleep_swap")
 
-    engine = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode")).engine
+    runner = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
+    engine, kind = runner.engine, runner.kind
     # The opening engine carries the collector, so it is built without sleep
     # mode; its recorded configuration keeps the flag for the untraced rebuilds.
-    assert "enable_sleep_mode" not in engine.kwargs
-    assert engine.gitm_llm_kwargs["enable_sleep_mode"] is True
-    cand = engine.gitm_restart_fn(engine, {"block_size": 32})
-    assert cand.kwargs["enable_sleep_mode"] is True
-    assert callable(engine.gitm_free_gpu_fraction_fn)
+    assert "enable_sleep_mode" not in engine.llm.kwargs
+    assert engine.config["enable_sleep_mode"] is True
+    cand = kind.launch(kind.merge(engine.config, {"block_size": 32}))
+    assert cand.llm.kwargs["enable_sleep_mode"] is True
+    assert isinstance(cand, SleepableEngine)
 
     monkeypatch.setenv("GITM_RESTART_MODE", "serial")
     plain = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode")).engine
-    assert "enable_sleep_mode" not in plain.kwargs
+    assert "enable_sleep_mode" not in plain.llm.kwargs
 
 
 def test_sleep_swap_keep_below_measures_own_bar_still_leaves_the_candidate_live():
@@ -1454,7 +1539,7 @@ def test_close_releases_the_running_engine_when_a_swap_stopped_halfway():
 def test_sleep_swap_fit_check_is_asked_about_the_candidates_settings():
     asked = []
     base = _SleepEngine(64, free=0.95)
-    base.gitm_free_gpu_fraction_fn = lambda e, values=None: asked.append(values) or 0.95
+    base.free_gpu_fraction = lambda knobs: asked.append(knobs) or 0.95
     app = _sleep_app(base)
     apply_intervention(_spec("max_num_seqs", 32), app, min_keep_delta=0.0)
 
@@ -1489,9 +1574,8 @@ def test_free_gpu_fraction_reads_only_the_gpus_the_candidate_would_use(monkeypat
     monkeypatch.setenv("GITM_VLLM_TP", "8")
 
     engine = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode")).engine
-    free = engine.gitm_free_gpu_fraction_fn
-    assert free(engine) == pytest.approx(0.05)
-    assert free(engine, {"tensor_parallel_size": 4}) == pytest.approx(0.95)
+    assert engine.free_gpu_fraction({}) == pytest.approx(0.05)
+    assert engine.free_gpu_fraction({"tensor_parallel_size": 4}) == pytest.approx(0.95)
 
 
 def test_run_loop_checkpoints_swaps_before_the_run_ends(tmp_path, monkeypatch):
@@ -1524,7 +1608,8 @@ def test_run_loop_checkpoints_swaps_before_the_run_ends(tmp_path, monkeypatch):
 
     engine = _SleepEngine()
     with pytest.raises(RuntimeError, match="node lost"):
-        run_loop(LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
+        run_loop(LoopConfig(engine=engine, kind=_SleepKind(engine), batch=_BATCH,
+                     workload="vllm-decode", budget="24h",
                             scratch=str(tmp_path), top_n_interventions=50))
 
     (record_path,) = tmp_path.rglob("restart_mode.json")
@@ -1540,14 +1625,14 @@ def test_sleep_swap_candidate_that_will_not_wake_for_the_keep_is_rolled_back(mon
     # hands back an engine still asleep.
     from gitm.optimizer.apply import NoiseFloor
 
-    real_wake = _SleepEngine.wake_up
+    real_wake = _SleepEngine.wake
 
     def wake(self):
         if self.scheduler_config.max_num_seqs == 66:
             raise RuntimeError("wake_up failed")
         real_wake(self)
 
-    monkeypatch.setattr(_SleepEngine, "wake_up", wake)
+    monkeypatch.setattr(_SleepEngine, "wake", wake)
     base = _SleepEngine(64)
     noise = NoiseFloor()
     noise.samples.extend([0.2, -0.2, 0.2])
@@ -1591,7 +1676,9 @@ def test_run_loop_writes_the_last_swap_on_the_way_out(tmp_path, monkeypatch):
     monkeypatch.setenv("GITM_RESTART_MODE", "sleep_swap")
 
     with pytest.raises(RuntimeError, match="node lost"):
-        run_loop(LoopConfig(engine=_SleepEngine(), workload="vllm-decode", budget="24h",
+        engine = _SleepEngine()
+        run_loop(LoopConfig(engine=engine, kind=_SleepKind(engine), batch=_BATCH,
+                            workload="vllm-decode", budget="24h",
                             scratch=str(tmp_path), top_n_interventions=50))
 
     (record_path,) = tmp_path.rglob("restart_mode.json")

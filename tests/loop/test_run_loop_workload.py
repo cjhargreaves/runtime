@@ -319,8 +319,8 @@ def test_cli_run_rejects_unknown_workload(tmp_path: Path, capsys):
 
 
 def test_vllm_decode_factory_returns_wired_runner(monkeypatch):
-    """The vllm-decode factory MUST return a runner wired with the live engine and
-    its Phase-4 A/B hooks.
+    """The vllm-decode factory MUST return a runner wired with the live engine,
+    the kind that launches it again and the batch an A/B measures.
 
     Regression guard: a refactor (#55, "real restart-apply") once dropped the
     trailing ``run.engine = ...`` wiring and ``return run``, so the factory
@@ -334,7 +334,7 @@ def test_vllm_decode_factory_returns_wired_runner(monkeypatch):
     import sys
     import types
 
-    from gitm.scheduler.loop import LoopConfig
+    from gitm.scheduler.loop import LoopConfig, _engine_throughput_fn
     from gitm.workloads import get_factory
 
     class _Out:
@@ -347,10 +347,11 @@ def test_vllm_decode_factory_returns_wired_runner(monkeypatch):
             self.kwargs = kwargs
 
         def generate(self, prompts, params):
-            return [_Out(params.max_tokens) for _ in prompts]
+            return [_Out(param.max_tokens) for param in params]
 
     class _SamplingParams:
-        def __init__(self, max_tokens: int = 0, temperature: float = 0.0):
+        def __init__(self, max_tokens: int = 0, temperature: float = 0.0,
+                     ignore_eos: bool = False):
             self.max_tokens = max_tokens
             self.temperature = temperature
 
@@ -369,17 +370,19 @@ def test_vllm_decode_factory_returns_wired_runner(monkeypatch):
     engine = getattr(runner, "engine", None)
     assert engine is not None, "run.engine not attached — loop stays predict-only"
     assert getattr(runner, "workload_id", None) == "vllm-decode"
-    # Structural-knob hooks the loop reads off the engine (gitm.scheduler.loop
-    # Phase 4). Without gitm_restart_fn, fp8/quant get rejected instead of measured.
-    assert callable(getattr(engine, "gitm_throughput_fn", None))
-    assert callable(getattr(engine, "gitm_restart_fn", None))
+    # What the loop launches and measures with (gitm.scheduler.loop Phase 4).
+    # Without the kind, fp8/quant get rejected instead of measured.
+    kind, batch = runner.kind, runner.batch
+    assert kind is not None and batch is not None
     # The observe runner produces a real token count, and the throughput probe
     # measures whatever engine it is handed (3 prompts x 5 tokens).
     assert runner()["generated_tokens"] == 3 * 5
-    assert engine.gitm_throughput_fn(engine) > 0
-    # The restart hook rebuilds a fresh engine with the structural knob applied.
-    rebuilt = engine.gitm_restart_fn(engine, {"kv_cache_dtype": "fp8"})
-    assert rebuilt is not engine and rebuilt.kwargs["kv_cache_dtype"] == "fp8"
+    probe = _engine_throughput_fn(engine, runner, None, batch)
+    assert probe(engine) > 0
+    # A launch builds a fresh engine with the structural knob applied.
+    rebuilt = kind.launch(kind.merge(engine.config, {"kv_cache_dtype": "fp8"}))
+    assert rebuilt is not engine and rebuilt.llm.kwargs["kv_cache_dtype"] == "fp8"
+    assert probe(rebuilt) > 0
 
 
 def test_vllm_engine_shutdown_keeps_global_state_while_another_engine_is_live(monkeypatch):
@@ -412,24 +415,31 @@ def test_vllm_engine_shutdown_keeps_global_state_while_another_engine_is_live(mo
     monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", ps)
     monkeypatch.delenv("GITM_VLLM_SYNTHETIC", raising=False)
 
-    baseline = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode")).engine
-    candidate = baseline.gitm_restart_fn(baseline, {"kv_cache_dtype": "fp8"})
+    runner = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
+    baseline, kind = runner.engine, runner.kind
+    candidate = kind.launch(kind.merge(baseline.config, {"kv_cache_dtype": "fp8"}))
 
-    candidate.gitm_shutdown_fn(candidate)  # rollback: baseline still live
+    candidate.stop()  # rollback: baseline still live
     assert destroyed == []
-    baseline.gitm_shutdown_fn(baseline)  # last engine out
+    baseline.stop()  # last engine out
     assert destroyed == ["model_parallel", "distributed_env"]
 
 
-def test_vllm_factory_returns_runner_with_live_engine_hooks(monkeypatch):
+def test_vllm_factory_returns_runner_with_live_engine_and_kind(monkeypatch):
     """The vLLM factory must return the decode runner, not just build the engine."""
+    import dataclasses
     import sys
     import types
 
     import gitm.workloads as workloads
+    from gitm.scheduler.loop import _engine_throughput_fn
+
+    @dataclasses.dataclass
+    class FakeEngineArgs:
+        swap_space: float = 4
 
     class FakeSamplingParams:
-        def __init__(self, *, max_tokens: int, temperature: float):
+        def __init__(self, *, max_tokens: int, temperature: float, ignore_eos: bool = False):
             self.max_tokens = max_tokens
             self.temperature = temperature
 
@@ -446,9 +456,9 @@ def test_vllm_factory_returns_runner_with_live_engine_hooks(monkeypatch):
             self.calls += 1
             return [
                 types.SimpleNamespace(
-                    outputs=[types.SimpleNamespace(token_ids=list(range(params.max_tokens)))]
+                    outputs=[types.SimpleNamespace(token_ids=list(range(param.max_tokens)))]
                 )
-                for _ in prompts
+                for param in params
             ]
 
     monkeypatch.setitem(
@@ -456,6 +466,9 @@ def test_vllm_factory_returns_runner_with_live_engine_hooks(monkeypatch):
         "vllm",
         types.SimpleNamespace(LLM=FakeLLM, SamplingParams=FakeSamplingParams),
     )
+    monkeypatch.setitem(sys.modules, "vllm.engine", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils",
+                        types.SimpleNamespace(EngineArgs=FakeEngineArgs))
     monkeypatch.setattr(workloads, "sync_device", lambda: None)
     monkeypatch.setenv("GITM_VLLM_MODEL", "fake/model")
     monkeypatch.setenv("GITM_VLLM_PROMPTS", "2")
@@ -465,29 +478,61 @@ def test_vllm_factory_returns_runner_with_live_engine_hooks(monkeypatch):
     runner = workloads.get_factory("vllm-decode")(None)
 
     assert callable(runner)
-    assert runner.engine is FakeLLM.instances[0]
-    assert callable(runner.engine.gitm_throughput_fn)
-    assert callable(runner.engine.gitm_restart_fn)
-    assert callable(runner.engine.gitm_baseline_restart_fn)
-    assert callable(runner.engine.gitm_shutdown_fn)
-    assert callable(runner.engine.gitm_activate_fn)
+    assert runner.engine.llm is FakeLLM.instances[0]
+    kind, batch = runner.kind, runner.batch
+    probe = _engine_throughput_fn(runner.engine, runner, None, batch)
 
     summary = runner()
     assert summary["generated_tokens"] == 8
     assert FakeLLM.instances[0].calls == 1
-    assert runner.engine.gitm_throughput_fn(runner.engine) > 0
+    assert probe(runner.engine) > 0
     baseline = runner.engine
-    restarted = runner.engine.gitm_restart_fn(runner.engine, {"swap_space": 2})
-    assert restarted.kwargs["gpu_memory_utilization"] == 0.45
-    assert restarted.kwargs["swap_space"] == 2
+    restarted = kind.launch(kind.merge(baseline.config, {"swap_space": 2}))
+    assert restarted.llm.kwargs["gpu_memory_utilization"] == 0.45
+    assert restarted.llm.kwargs["swap_space"] == 2
 
-    restarted.gitm_activate_fn(restarted)
-    assert runner.engine is restarted
+    runner.engine = restarted
     summary = runner()
     assert summary["generated_tokens"] == 8
-    assert restarted.calls == 1
+    assert restarted.llm.calls == 1
 
-    baseline.gitm_shutdown_fn(baseline)
+    baseline.stop()
     assert runner.engine is restarted
-    restarted.gitm_shutdown_fn(restarted)
-    assert runner.engine is None
+    assert runner()["generated_tokens"] == 8
+    restarted.stop()
+    assert restarted.stopped and baseline.stopped
+
+
+def test_a_runner_passed_with_its_own_engine_brings_its_kind_and_batch():
+    from types import SimpleNamespace
+
+    from gitm.scheduler.loop import LoopConfig, _adopt_runner
+
+    engine, kind, batch = object(), object(), object()
+    runner = SimpleNamespace(engine=engine, kind=kind, batch=batch)
+    cfg = LoopConfig(engine=engine, workload_runner=runner)
+    assert _adopt_runner(cfg, runner) is False
+    assert cfg.kind is kind and cfg.batch is batch
+
+
+def test_a_runner_for_another_engine_does_not_lend_its_kind_and_batch():
+    from types import SimpleNamespace
+
+    from gitm.scheduler.loop import LoopConfig, _adopt_runner
+
+    runner = SimpleNamespace(engine=object(), kind=object(), batch=object())
+    cfg = LoopConfig(engine=object(), workload_runner=runner)
+    assert _adopt_runner(cfg, runner) is False
+    assert cfg.kind is None and cfg.batch is None
+
+
+def test_a_registry_runner_hands_over_its_engine_and_is_owned_by_the_run():
+    from types import SimpleNamespace
+
+    from gitm.scheduler.loop import LoopConfig, _adopt_runner
+
+    engine, kind, batch = object(), object(), object()
+    cfg = LoopConfig()
+    assert _adopt_runner(cfg, SimpleNamespace(engine=engine, kind=kind, batch=batch)) is True
+    assert cfg.engine is engine and cfg.kind is kind and cfg.batch is batch
+    assert _adopt_runner(LoopConfig(), None) is False

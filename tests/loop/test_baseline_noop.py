@@ -16,7 +16,7 @@ from gitm.optimizer.vllm_knobs import (
     set_knob,
 )
 from gitm.tracer.schema import KernelEvent, Trace
-from tests.loop.test_vllm_knobs_and_restart import _FullEngine
+from tests.loop.test_vllm_knobs_and_restart import _BATCH, _FullEngine, _FullKind
 
 
 def _engine(**sched) -> SimpleNamespace:
@@ -128,12 +128,9 @@ def test_lever_that_becomes_a_noop_mid_run_is_dropped_on_rerank():
 class _EagerOffEngine(_FullEngine):
     """_FullEngine that also reports enforce_eager=False (CUDA graphs on)."""
 
-    def __init__(self, max_num_seqs: int = 64):
-        super().__init__(max_num_seqs)
+    def __init__(self, config=None):
+        super().__init__(config)
         self.model_config.enforce_eager = False
-
-    def _restart(self, _old_engine, knob_values):
-        return _EagerOffEngine(max_num_seqs=int(knob_values.get("max_num_seqs", 64)))
 
 
 def test_run_loop_records_baseline_noops_apart_from_rejections(tmp_path, monkeypatch):
@@ -150,7 +147,8 @@ def test_run_loop_records_baseline_noops_apart_from_rejections(tmp_path, monkeyp
     monkeypatch.setattr(loop, "capture", fake_capture)
     monkeypatch.setattr(loop, "sync_device", lambda: None)
 
-    out = run_loop(LoopConfig(engine=_EagerOffEngine(), workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=_EagerOffEngine(), kind=_FullKind(_EagerOffEngine),
+                              batch=_BATCH, workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), top_n_interventions=50))
 
     noops = json.loads((Path(out["run_dir"]) / "baseline_noop.json").read_text())
@@ -203,7 +201,8 @@ def test_run_loop_skips_and_records_a_lever_the_recapture_rerank_finds_is_now_a_
     monkeypatch.setattr(loop, "select_interventions", recording_select)
     monkeypatch.setattr(loop, "apply_intervention", recording_apply)
 
-    out = run_loop(LoopConfig(engine=_FullEngine(), workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=_FullEngine(), kind=_FullKind(), batch=_BATCH,
+                              workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), workload_runner=_Runner(),
                               rerank="recapture"))
 
@@ -267,7 +266,8 @@ def test_a_noop_the_rerank_finds_is_recorded_even_when_the_deadline_ends_the_run
     monkeypatch.setattr(
         loop.time, "time_ns", lambda: real_ns() + 10 ** 12 if clock["spent"] else real_ns())
 
-    out = run_loop(LoopConfig(engine=_FullEngine(), workload="vllm-decode", budget="30s",
+    out = run_loop(LoopConfig(engine=_FullEngine(), kind=_FullKind(), batch=_BATCH,
+                              workload="vllm-decode", budget="30s",
                               scratch=str(tmp_path), workload_runner=_Runner(),
                               rerank="recapture"))
 
@@ -328,7 +328,8 @@ def test_a_lever_flagged_as_a_noop_is_dropped_when_a_kept_change_makes_it_action
     monkeypatch.setattr(loop, "select_interventions", recording_select)
     monkeypatch.setattr(loop, "apply_intervention", recording_apply)
 
-    out = run_loop(LoopConfig(engine=_FullEngine(), workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=_FullEngine(), kind=_FullKind(), batch=_BATCH,
+                              workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), workload_runner=_Runner(),
                               rerank="recapture"))
 

@@ -105,7 +105,7 @@ def test_no_runner_probe_fails_the_ab_rather_than_deciding_on_noise():
     from gitm.optimizer.apply import LiveEngineApplicator, apply_intervention
     from gitm.scheduler.loop import _engine_throughput_fn
 
-    engine = SimpleNamespace(gitm_llm_kwargs={})
+    engine = SimpleNamespace(config={})
     spec = InterventionSpec.model_validate(dict(
         name="probe_test", summary="s", knob="max_num_seqs", value=64,
         expected_delta_mean=0.05, expected_delta_lo=0.0, expected_delta_hi=0.1,
@@ -142,8 +142,8 @@ def test_restart_ab_under_the_default_probe_is_an_error_not_a_result():
 
     # A cap that leaves room for both engines, so the restart is reachable and
     # this stays a test about the probe rather than about memory.
-    original = SimpleNamespace(gitm_llm_kwargs={'gpu_memory_utilization': 0.4})
-    rebuilt = SimpleNamespace(gitm_llm_kwargs={'gpu_memory_utilization': 0.4})
+    original = SimpleNamespace(config={'gpu_memory_utilization': 0.4})
+    rebuilt = SimpleNamespace(config={'gpu_memory_utilization': 0.4})
     log = DegradationLog()
     spec = InterventionSpec.model_validate(dict(
         name="restart_test", summary="s", knob="max_num_seqs", value=64,

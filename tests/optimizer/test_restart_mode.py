@@ -35,12 +35,24 @@ def _structural_spec():
 
 
 class _Engine:
-    """An engine gitm built: it always carries the kwargs it was built with."""
+    """An engine gitm built: it always carries the config it was launched with."""
 
     def __init__(self, fraction=None, baseline_restart=True):
-        self.gitm_llm_kwargs = {} if fraction is None else {"gpu_memory_utilization": fraction}
-        if baseline_restart:
-            self.gitm_baseline_restart_fn = lambda old: _Engine(fraction)
+        self.config = {} if fraction is None else {"gpu_memory_utilization": fraction}
+        self.rebuild = (lambda old: _Engine(fraction)) if baseline_restart else None
+
+    def live_range(self, knob):
+        return None
+
+    def set_live(self, values):
+        return {}
+
+    def stop(self):
+        pass
+
+
+def _mode(engine, requested):
+    return resolve_restart_mode(engine, requested, engine.rebuild)
 
 
 # --- what fraction the next engine will ask for -----------------------------
@@ -66,7 +78,7 @@ def test_an_engine_gitm_did_not_build_is_unknown_rather_than_assumed():
 
 def test_an_unreadable_fraction_falls_back_rather_than_raising():
     e = _Engine()
-    e.gitm_llm_kwargs = {"gpu_memory_utilization": "not a number"}
+    e.config = {"gpu_memory_utilization": "not a number"}
     assert gpu_fraction(e) == 0.9
 
 
@@ -94,34 +106,36 @@ def test_the_default_build_cannot_run_a_parallel_restart():
 
 
 def test_serial_is_the_default_where_a_baseline_can_be_rebuilt():
-    mode, why = resolve_restart_mode(_Engine(0.9), None)
+    mode, why = _mode(_Engine(0.9), None)
     assert mode == "serial" and "default" in why
 
 
 def test_parallel_remains_the_fallback_with_no_baseline_restart():
     """Serial has nothing to restore with there, so parallel is the only mode —
     and it is chosen for that reason rather than inherited as a default."""
-    mode, why = resolve_restart_mode(_Engine(0.9, baseline_restart=False), None)
+    mode, why = _mode(_Engine(0.9, baseline_restart=False), None)
     assert mode == "parallel" and "baseline_restart_fn" in why
 
 
 def test_an_explicit_choice_wins_either_way():
     for want in ("parallel", "serial"):
-        mode, why = resolve_restart_mode(_Engine(0.9), want)
+        mode, why = _mode(_Engine(0.9), want)
         assert mode == want and why == "set explicitly"
 
 
 def test_an_unknown_mode_is_refused():
     with pytest.raises(ValueError, match="parallel.*serial"):
-        resolve_restart_mode(_Engine(0.9), "sequential")
+        _mode(_Engine(0.9), "sequential")
 
 
 # --- the refusal, where it matters ------------------------------------------
 
 
 def _applicator(fraction, **kw):
+    engine = _Engine(fraction)
+    kw.setdefault("baseline_restart_fn", engine.rebuild)
     return LiveEngineApplicator(
-        _Engine(fraction), throughput_fn=lambda e: 1.0,
+        engine, throughput_fn=lambda e: 1.0,
         restart_fn=lambda e, v: _Engine(fraction), **kw)
 
 
@@ -189,14 +203,21 @@ def test_a_baseline_rebuild_passed_as_an_argument_is_enough_for_serial():
     assert app._restart_mode == "serial"
 
 
-def test_a_baseline_rebuild_on_the_engine_is_enough_for_serial():
-    """The other direction, which was worse: it resolved to serial and then
-    failed every structural apply because the argument was missing."""
+def test_the_argument_is_the_only_source_for_a_baseline_rebuild():
+    """The mode and the apply path read the same argument. A rebuild left on
+    the engine as an attribute is not a second source that can disagree."""
+    engine = _Engine(0.9)
+    engine.gitm_baseline_restart_fn = engine.rebuild
+    ignored = LiveEngineApplicator(
+        engine, throughput_fn=lambda e: 1.0,
+        restart_fn=lambda e, v: _Engine(0.9))
+    assert ignored._restart_mode == "parallel"
+    assert ignored._baseline_restart_fn is None
     app = LiveEngineApplicator(
         _Engine(0.9), throughput_fn=lambda e: 1.0,
-        restart_fn=lambda e, v: _Engine(0.9))
+        restart_fn=lambda e, v: _Engine(0.9),
+        baseline_restart_fn=engine.rebuild)
     assert app._restart_mode == "serial"
-    assert app._baseline_restart_fn is not None
     app.apply(_structural_spec())      # reaches the rebuild rather than raising
 
 

@@ -77,11 +77,12 @@ def _run_leg(leg: str) -> float:
     run = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
     eng = run.engine
     if PROFILE_TORCH:
-        eng.start_profile()
-    tps = eng.gitm_throughput_fn(eng)
+        eng.llm.start_profile()
+    eng.reset_prefix_cache()
+    result = eng.run(run.batch)
     if PROFILE_TORCH:
-        eng.stop_profile()
-    return tps
+        eng.llm.stop_profile()
+    return result.tokens / result.wall_s
 
 
 def main(argv: list[str]) -> None:

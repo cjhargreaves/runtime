@@ -49,10 +49,10 @@ def _fake_vllm(monkeypatch, seen):
             seen.append((os.environ.get(injection.ENV_LIB), kwargs.get("enforce_eager")))
 
         def generate(self, prompts, params):
-            return [_Out(params.max_tokens) for _ in prompts]
+            return [_Out(param.max_tokens) for param in params]
 
     class _SamplingParams:
-        def __init__(self, max_tokens=0, temperature=0.0):
+        def __init__(self, max_tokens=0, temperature=0.0, ignore_eos=False):
             self.max_tokens = max_tokens
 
     fake = types.ModuleType("vllm")
@@ -72,21 +72,25 @@ def test_only_the_opening_engine_and_retraces_carry_the_tracer(tmp_path, monkeyp
         monkeypatch.setenv(var, val)
     monkeypatch.delenv("GITM_VLLM_SYNTHETIC", raising=False)
 
-    engine = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode")).engine
-    assert engine.gitm_traced and seen[-1][0] == "/x/libgitm_inject.so"
+    runner = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
+    engine, kind = runner.engine, runner.kind
+    assert engine.traced and seen[-1][0] == "/x/libgitm_inject.so"
 
-    candidate = engine.gitm_restart_fn(engine, {"max_num_seqs": 64})
-    assert seen[-1][0] is None and not candidate.gitm_traced
-    baseline = engine.gitm_baseline_restart_fn(engine)
-    assert seen[-1][0] is None and not baseline.gitm_traced
+    candidate = kind.launch(kind.merge(engine.config, {"max_num_seqs": 64}))
+    assert seen[-1][0] is None and not candidate.traced
+    baseline = kind.launch(engine.config)
+    assert seen[-1][0] is None and not baseline.traced
 
-    retrace = baseline.gitm_traced_rebuild_fn(baseline)
+    retrace = kind.launch(baseline.config, traced=True)
     assert seen[-1] == ("/x/libgitm_inject.so", True)          # traced, and eager
-    assert "enforce_eager" not in retrace.gitm_llm_kwargs or \
-        retrace.gitm_llm_kwargs["enforce_eager"] == engine.gitm_llm_kwargs.get("enforce_eager")
-    # Every engine the factory builds carries the loop's hooks, not only the first.
-    for e in (candidate, baseline, retrace):
-        assert callable(e.gitm_throughput_fn) and callable(e.gitm_restart_fn)
+    assert retrace.traced
+    assert "enforce_eager" not in retrace.config or \
+        retrace.config["enforce_eager"] == engine.config.get("enforce_eager")
+    # Every engine the kind launches runs the batch, not only the first.
+    for launched in (candidate, baseline, retrace):
+        assert launched.run(runner.batch).tokens == 2 * 3
+    assert candidate.config == {**engine.config, "max_num_seqs": 64}
+    assert baseline.config == engine.config == retrace.config
 
 
 def _run_on_a_traced_opening_engine(tmp_path, monkeypatch, rerank="off"):
@@ -95,7 +99,7 @@ def _run_on_a_traced_opening_engine(tmp_path, monkeypatch, rerank="off"):
     import gitm.scheduler.loop as loop
     from gitm.scheduler.loop import LoopConfig, run_loop
     from tests.conftest import make_kernel, make_trace
-    from tests.loop.test_vllm_knobs_and_restart import _FullEngine
+    from tests.loop.test_vllm_knobs_and_restart import _BATCH, _FullEngine, _FullKind
 
     @contextmanager
     def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
@@ -109,23 +113,20 @@ def _run_on_a_traced_opening_engine(tmp_path, monkeypatch, rerank="off"):
     measured_on: list[bool] = []
 
     class _Engine(_FullEngine):
-        def __init__(self, traced=False, max_num_seqs=64):
-            super().__init__(max_num_seqs=max_num_seqs)
-            self.gitm_traced = traced
-            self.gitm_throughput_fn = self._tps
-            self.gitm_untraced_rebuild_fn = lambda old: _Engine(False, old.scheduler_config.max_num_seqs)
-            self.gitm_traced_rebuild_fn = lambda old: _Engine(True, old.scheduler_config.max_num_seqs)
+        def run(self, batch):
+            measured_on.append(self.traced)
+            return super().run(batch)
 
-        def _tps(self, e):
-            measured_on.append(e.gitm_traced)
-            return float(e.scheduler_config.max_num_seqs)
+    class _Kind(_FullKind):
+        def launch(self, config, *, traced=False, labels=True):
+            engine = _Engine(config)
+            engine.traced = traced
+            return engine
 
-        def _restart(self, _old, knob_values):
-            return _Engine(False, int(knob_values.get("max_num_seqs", 64)))
-
-    out = run_loop(LoopConfig(engine=_Engine(traced=True), workload="vllm-decode",
-                              budget="24h", scratch=str(tmp_path), top_n_interventions=5,
-                              rerank=rerank))
+    kind = _Kind()
+    out = run_loop(LoopConfig(engine=kind.launch({}, traced=True), kind=kind, batch=_BATCH,
+                              workload="vllm-decode", budget="24h", scratch=str(tmp_path),
+                              top_n_interventions=5, rerank=rerank))
 
     assert measured_on, "no A/B was measured"
     assert not any(measured_on), "an A/B was measured on a traced engine"
@@ -218,11 +219,12 @@ def _engines_with_nvtx(tmp_path, monkeypatch):
         monkeypatch.setenv(var, val)
     monkeypatch.delenv("GITM_VLLM_SYNTHETIC", raising=False)
 
-    engine = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode")).engine
-    candidate = engine.gitm_restart_fn(engine, {"max_num_seqs": 64})
-    baseline = engine.gitm_baseline_restart_fn(engine)
-    retrace = baseline.gitm_traced_rebuild_fn(baseline)
-    return seen, (engine, candidate, baseline, retrace)
+    runner = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
+    engine, kind = runner.engine, runner.kind
+    candidate = kind.launch(kind.merge(engine.config, {"max_num_seqs": 64}))
+    baseline = kind.launch(engine.config)
+    retrace = kind.launch(baseline.config, traced=True)
+    return seen, (engine, candidate, baseline, retrace), kind
 
 
 def test_traced_engines_name_each_kernels_layer_and_ab_engines_do_not(tmp_path, monkeypatch):
@@ -231,7 +233,7 @@ def test_traced_engines_name_each_kernels_layer_and_ab_engines_do_not(tmp_path, 
     could target nothing."""
     monkeypatch.setenv("GITM_VLLM_NVTX", "1")
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
-    seen, engines = _engines_with_nvtx(tmp_path, monkeypatch)
+    seen, engines, kind = _engines_with_nvtx(tmp_path, monkeypatch)
     opening, candidate, baseline, retrace = seen
     # vLLM's V2 runner ignores the flag, so traced engines run V1.
     assert opening == (True, "1", "0") and retrace == (True, "1", "0")
@@ -240,21 +242,21 @@ def test_traced_engines_name_each_kernels_layer_and_ab_engines_do_not(tmp_path, 
     # Not part of the configuration: an engine rebuilt from a traced one does
     # not inherit the ranges.
     for e in engines:
-        assert "enable_layerwise_nvtx_tracing" not in e.gitm_llm_kwargs
+        assert "enable_layerwise_nvtx_tracing" not in e.config
     assert injection.ENV_NVTX not in os.environ
 
 
 def test_layer_identity_can_be_turned_off(tmp_path, monkeypatch):
     monkeypatch.setenv("GITM_VLLM_NVTX", "0")
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
-    seen, _ = _engines_with_nvtx(tmp_path, monkeypatch)
+    seen, _, kind = _engines_with_nvtx(tmp_path, monkeypatch)
     assert all(row == (False, None, None) for row in seen)
 
 
 def test_an_operators_runner_choice_is_kept(tmp_path, monkeypatch):
     monkeypatch.setenv("GITM_VLLM_NVTX", "1")
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
-    seen, _ = _engines_with_nvtx(tmp_path, monkeypatch)
+    seen, _, kind = _engines_with_nvtx(tmp_path, monkeypatch)
     assert all(row[2] == "1" for row in seen)
 
 
@@ -266,23 +268,24 @@ def test_layer_labels_are_on_by_default_on_amd(tmp_path, monkeypatch):
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setattr(injection, "active_vendor", lambda: "amd")
     monkeypatch.setattr(injection, "detect_vendor", lambda: "amd")
-    seen, (opening, candidate, baseline, retrace) = _engines_with_nvtx(tmp_path, monkeypatch)
+    seen, (opening, candidate, baseline, retrace), kind = _engines_with_nvtx(tmp_path, monkeypatch)
     assert [row[0] for row in seen] == [True, False, False, True]
-    assert opening.gitm_labelled and retrace.gitm_labelled
-    assert not candidate.gitm_labelled and not baseline.gitm_labelled
+    assert opening.labelled and retrace.labelled
+    assert not candidate.labelled and not baseline.labelled
 
 
-def test_an_unlabelled_rebuild_keeps_the_tracer_and_drops_the_ranges_for_good(
+def test_a_launch_without_labels_keeps_the_tracer_and_drops_the_ranges(
         tmp_path, monkeypatch):
     """The loop's fallback after a labelled engine fails: still traced, so every
-    kernel is recorded, but no later re-trace walks into the same failure."""
+    kernel is recorded. The loop asks for labels=False on every later re-trace,
+    so none walks into the same failure."""
     monkeypatch.delenv("GITM_VLLM_NVTX", raising=False)
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
-    seen, (opening, *_rest) = _engines_with_nvtx(tmp_path, monkeypatch)
-    fallback = opening.gitm_unlabelled_rebuild_fn(opening)
-    later = fallback.gitm_traced_rebuild_fn(fallback)
-    assert fallback.gitm_traced and later.gitm_traced
-    assert not fallback.gitm_labelled and not later.gitm_labelled
+    seen, (opening, *_rest), kind = _engines_with_nvtx(tmp_path, monkeypatch)
+    fallback = kind.launch(opening.config, traced=True, labels=False)
+    later = kind.launch(fallback.config, traced=True, labels=False)
+    assert fallback.traced and later.traced
+    assert not fallback.labelled and not later.labelled
     assert seen[-2:] == [(False, None, None), (False, None, None)]
 
 
@@ -292,10 +295,10 @@ def test_the_unlabelled_rebuild_drops_ranges_the_extra_json_asked_for(tmp_path, 
     monkeypatch.delenv("GITM_VLLM_NVTX", raising=False)
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setenv("GITM_VLLM_EXTRA_JSON", '{"enable_layerwise_nvtx_tracing": true}')
-    seen, (opening, *_rest) = _engines_with_nvtx(tmp_path, monkeypatch)
-    fallback = opening.gitm_unlabelled_rebuild_fn(opening)
-    later = fallback.gitm_traced_rebuild_fn(fallback)
-    assert not fallback.gitm_labelled and not later.gitm_labelled
+    seen, (opening, *_rest), kind = _engines_with_nvtx(tmp_path, monkeypatch)
+    fallback = kind.launch(opening.config, traced=True, labels=False)
+    later = kind.launch(fallback.config, traced=True, labels=False)
+    assert not fallback.labelled and not later.labelled
     assert [s[0] for s in seen[-2:]] == [False, False]
 
 
@@ -304,7 +307,7 @@ def test_layer_labels_can_be_opted_into_on_amd(tmp_path, monkeypatch):
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setattr(injection, "active_vendor", lambda: "amd")
     monkeypatch.setattr(injection, "detect_vendor", lambda: "amd")
-    seen, _ = _engines_with_nvtx(tmp_path, monkeypatch)
+    seen, _, kind = _engines_with_nvtx(tmp_path, monkeypatch)
     opening, candidate, baseline, retrace = seen
     assert opening[0] and retrace[0] and not candidate[0] and not baseline[0]
 
@@ -326,12 +329,13 @@ def test_the_opening_capture_is_eager_and_the_baseline_is_stock_vllm(tmp_path, m
         monkeypatch.setenv(var, val)
     monkeypatch.delenv("GITM_VLLM_SYNTHETIC", raising=False)
 
-    opening = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode")).engine
+    runner = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
+    opening = runner.engine
     assert seen[-1] == ("/x/libgitm_inject.so", True)            # traced, and eager
-    assert "enforce_eager" not in opening.gitm_llm_kwargs
-    baseline = opening.gitm_untraced_rebuild_fn(opening)
+    assert "enforce_eager" not in opening.config
+    baseline = runner.kind.launch(opening.config)
     assert seen[-1] == (None, None)                               # untraced, vLLM's default
-    assert not baseline.gitm_traced
+    assert not baseline.traced
 
 
 def test_enforce_eager_still_makes_the_baseline_eager(tmp_path, monkeypatch):
@@ -347,6 +351,6 @@ def test_enforce_eager_still_makes_the_baseline_eager(tmp_path, monkeypatch):
         monkeypatch.setenv(var, val)
     monkeypatch.delenv("GITM_VLLM_SYNTHETIC", raising=False)
 
-    opening = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode")).engine
-    opening.gitm_untraced_rebuild_fn(opening)
+    runner = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
+    runner.kind.launch(runner.engine.config)
     assert seen[-1] == (None, True)

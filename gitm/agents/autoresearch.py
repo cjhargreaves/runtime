@@ -1330,7 +1330,7 @@ def _autoresearch_pass(
         post_cfg: dict | None = None
         if reason is None:
             eng = getattr(applicator, "engine", None)
-            pre_cfg = dict(getattr(eng, "gitm_llm_kwargs", None) or {}) if eng else None
+            pre_cfg = dict(getattr(eng, "config", None) or {}) if eng else None
             # Scoped, so a fallback the probe records during this A/B is charged
             # to this candidate and not to the ones measured before or after it.
             with degradations.scope(c.spec.name) if degradations is not None else nullcontext():

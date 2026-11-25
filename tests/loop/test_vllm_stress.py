@@ -17,6 +17,7 @@ from gitm.optimizer.vllm_knobs import get_knob, set_knob
 from gitm.planner.graph import predict_graph
 from gitm.tracer.vllm_stats import SchedulerStatsSampler, read_scheduler_stats, summarize
 from tests.conftest import make_kernel, make_trace
+from tests.loop.test_engine_contract import RestartOnly
 
 
 def _spec(knob, value):
@@ -34,7 +35,7 @@ class _SchedCfg:
         self.max_num_seqs = 32
 
 
-class _Engine:
+class _Engine(RestartOnly):
     def __init__(self, max_num_seqs: int = 32):
         self.scheduler_config = _SchedCfg()
         self.scheduler_config.max_num_seqs = max_num_seqs
@@ -389,7 +390,7 @@ def test_occupancy_clamped_under_multiple_schedulers():
 
 def test_measure_rolls_back_on_nonpositive_baseline():
     """An unmeasurable (zero) baseline must roll the candidate back, not keep it."""
-    class _Idle:
+    class _Idle(RestartOnly):
         scheduler_config = _SchedCfg()
 
     # Baseline probe returns 0 (idle engine), so measure() raises after apply.
@@ -516,3 +517,23 @@ def test_an_engine_with_no_capacity_still_falls_back_through_the_sampler():
     assert summ.max_num_seqs is None              # but nothing to bound it
     assert summ.mean_bounded_inflight is None
     assert _batch_config_from_stats(summ) == (None, None)
+
+
+def test_max_num_seqs_asks_an_engine_that_answers_for_its_own_knobs():
+    from gitm.tracer.vllm_stats import _max_num_seqs
+
+    class Wrapped:
+        scheduler_config = None
+
+        def __init__(self, answer):
+            self.answer = answer
+
+        def knob_value(self, name):
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return {"max_num_seqs": self.answer}[name]
+
+    assert _max_num_seqs(Wrapped(48)) == 48
+    assert _max_num_seqs(Wrapped(KeyError("max_num_seqs"))) is None
+    assert _max_num_seqs(Wrapped(ConnectionError("server is gone"))) is None
+    assert _max_num_seqs(Wrapped("many")) is None

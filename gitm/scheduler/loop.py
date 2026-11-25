@@ -15,9 +15,10 @@ import re
 import time
 import uuid
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from gitm._paths import runs_dir, traces_dir
@@ -257,7 +258,7 @@ def _already_set(engine: Any, spec: Any) -> str | None:
     what it does not. A default vLLM resolves at run time (``None``), a relative
     value, and an engine with no recorded configuration are never skipped.
     """
-    kwargs = getattr(engine, "gitm_llm_kwargs", None)
+    kwargs = getattr(engine, "config", None)
     if kwargs is None or getattr(spec, "value_multiplier", None) is not None:
         return None
     values = spec.knob_values
@@ -268,7 +269,8 @@ def _already_set(engine: Any, spec: Any) -> str | None:
     return "the engine already runs " + ", ".join(f"{k}={v}" for k, v in values.items())
 
 
-def _final_check(applicator: LiveEngineApplicator, original: dict[str, Any]) -> dict[str, Any]:
+def _final_check(applicator: LiveEngineApplicator, original: dict[str, Any],
+                 kind: Any = None) -> dict[str, Any]:
     """The run's one end-to-end number: the configuration it started from
     against the one it ends with, measured as a single A/B.
 
@@ -280,20 +282,17 @@ def _final_check(applicator: LiveEngineApplicator, original: dict[str, Any]) -> 
     final configuration if it held up, the original if it did not.
     """
     engine = applicator.engine
-    final = dict(getattr(engine, "gitm_llm_kwargs", None) or {})
+    final = dict(getattr(engine, "config", None) or {})
     changed = {k: v for k, v in final.items() if original.get(k) != v}
     if not changed:
         return {"skipped": "the final configuration is the original one"}
     if any(k not in final for k in original):
         return {"skipped": "a kept change removed a setting, which a candidate cannot express"}
-    rebuild = getattr(engine, "gitm_untraced_rebuild_fn", None)
-    if not callable(rebuild):
+    if kind is None:
         return {"skipped": "the engine cannot rebuild a configuration"}
-    import types
-
     LiveEngineApplicator._shutdown(engine)
     try:
-        original_engine = rebuild(types.SimpleNamespace(gitm_llm_kwargs=dict(original)))
+        original_engine = kind.launch(dict(original))
     except Exception as exc:  # noqa: BLE001 - reported as the engine being lost
         # The final engine is already released, so there is none left.
         applicator.engine = None
@@ -323,7 +322,7 @@ def _final_check(applicator: LiveEngineApplicator, original: dict[str, Any]) -> 
     # Which configuration the run is left on, read off the engine actually
     # running rather than inferred from the verdict: a combination that does not
     # hold up is rolled back, and the original is what the run returns.
-    running = dict(getattr(applicator.engine, "gitm_llm_kwargs", None) or {})
+    running = dict(getattr(applicator.engine, "config", None) or {})
     out["ends_on"] = ("final" if running == final else
                       "original" if running == original else "unknown")
     return out
@@ -374,20 +373,21 @@ def _note_ab(
 
 
 def _engine_throughput_fn(
-    engine: Any, runner: Any, degradations: DegradationLog | None = None
+    engine: Any, runner: Any, degradations: DegradationLog | None = None,
+    batch: Any = None,
 ) -> Any:
     """Resolve a decode-throughput probe for the live A/B.
 
-    Prefers an explicit ``engine.gitm_throughput_fn`` (the engine owns what "a
-    decode" means); otherwise times the workload ``runner`` and divides generated
-    tokens by elapsed seconds. Re-running the runner re-runs the decode under the
+    With a ``batch`` (:class:`gitm.engines.interface.Batch`) it runs that batch
+    on whichever engine it is handed and divides output tokens by the run's wall
+    time, with the prefix cache emptied first, outside the timer. Otherwise it
+    times the workload ``runner`` and divides generated tokens by elapsed seconds. Re-running the runner re-runs the decode under the
     engine's current config, so an in-place hot-swap is reflected in the measurement.
 
     Contract: this default probe re-runs the (potentially expensive) full workload
     and is bound to the *original* engine, so it is only valid for in-place
-    hot-swap A/Bs. A deployment that supplies ``gitm_restart_fn`` (structural-knob
-    restart-apply, which swaps in a *new* engine) MUST also supply an engine-aware
-    ``gitm_throughput_fn`` — the default cannot measure the restarted engine.
+    hot-swap A/Bs. A run that restarts engines needs a ``batch``: the default
+    cannot measure the restarted engine.
 
     Both halves of that contract are now enforced rather than documented, and
     each refusal is a raise: :func:`apply_intervention` turns a failed measure
@@ -410,12 +410,16 @@ def _engine_throughput_fn(
       :data:`AB_UNIT` degradation naming its unit, so nothing reports steps or
       events as tok/s.
     """
-    explicit = getattr(engine, "gitm_throughput_fn", None)
-    if callable(explicit):
-        return explicit
+    if batch is not None:
+        def _batch_tps(target: Any) -> float:
+            target.reset_prefix_cache()
+            result = target.run(batch)
+            return result.tokens / max(result.wall_s, 1e-9)
+
+        return _batch_tps
 
     if runner is None:
-        why = "no workload runner and no engine.gitm_throughput_fn: nothing to time"
+        why = "no workload runner and no batch: nothing to time"
         _note_ab(degradations, AB_PROBE, "no throughput probe", why, UNRELIABLE)
 
         def _no_probe(_engine: Any) -> float:
@@ -430,7 +434,7 @@ def _engine_throughput_fn(
     def _tps(_engine: Any) -> float:
         if _engine is not engine:
             why = ("the default probe drives the engine the runner was built with, "
-                   "not the restarted one; supply engine.gitm_throughput_fn")
+                   "not the restarted one; the run needs a batch to measure it")
             _note_ab(degradations, AB_PROBE, "no measurement of the restarted engine", why,
                      UNRELIABLE)
             raise RuntimeError(why)
@@ -525,6 +529,8 @@ class LoopConfig:
     # Optional explicit driver for the embedded/engine path. When unset, the
     # loop looks up ``workload`` in the workload registry (gitm.workloads).
     workload_runner: WorkloadRunner | None = None
+    kind: Any = None
+    batch: Any = None
 
 
 def _hf_config_from_engine(engine: Any) -> Any:
@@ -533,6 +539,11 @@ def _hf_config_from_engine(engine: Any) -> Any:
     model shape are read from."""
     if engine is None:
         return None
+    if callable(getattr(engine, "model_config", None)):
+        try:
+            return _config_object(engine.model_config())
+        except (OSError, KeyError, ValueError):
+            return None
     for path in (
         "llm_engine.model_config.hf_config",
         "llm_engine.vllm_config.model_config.hf_config",
@@ -546,6 +557,15 @@ def _hf_config_from_engine(engine: Any) -> Any:
         if obj is not None:
             return obj
     return None
+
+
+def _config_object(config: Mapping[str, Any]) -> Any:
+    """A ``config.json`` mapping as the attribute object the readers here take."""
+    fields = dict(config)
+    for nested in ("text_config", "quantization_config"):
+        if isinstance(fields.get(nested), Mapping):
+            fields[nested] = SimpleNamespace(**fields[nested])
+    return SimpleNamespace(**fields)
 
 
 def _hf_config_dict(hf: Any) -> dict[str, Any]:
@@ -616,8 +636,9 @@ def _model_spec_from_hf_explained(hf: Any):
     """
     if hf is None:
         return None, "no HF config to read"
+    text = getattr(hf, "text_config", None) or hf
     for need in ("hidden_size", "num_attention_heads", "num_hidden_layers", "vocab_size"):
-        if getattr(hf, need, None) is None:
+        if getattr(text, need, None) is None:
             return None, f"HF config has no {need!r}"
     spec = _model_spec_from_hf(hf)
     return (spec, None) if spec is not None else (None, "HF config fields did not parse")
@@ -1005,8 +1026,17 @@ without the thing it asked for.
 """
 
 
-def _swap_engine(old: Any, build: Any) -> tuple[Any, str | None]:
-    """Shut ``old`` down and replace it with ``build(old)``, made the live engine.
+def _relaunch(kind: Any, **flags: Any) -> Any:
+    """``build(old) -> new`` launching ``old``'s configuration again, or ``None``
+    when there is no engine kind to launch with."""
+    if kind is None:
+        return None
+    return lambda old: kind.launch(old.config, **flags)
+
+
+def _swap_engine(old: Any, build: Any, runner: Any = None) -> tuple[Any, str | None]:
+    """Shut ``old`` down and replace it with ``build(old)``, made the engine
+    ``runner`` drives.
 
     ``(new_engine, None)``, or ``(None, reason)`` when the rebuild failed. Used to
     move between a traced and an untraced build of the same configuration (K-1):
@@ -1020,9 +1050,8 @@ def _swap_engine(old: Any, build: Any) -> tuple[Any, str | None]:
         return None, f"{type(exc).__name__}: {exc}"
     if new is None:
         return None, "the rebuild produced no engine"
-    activate = getattr(new, "gitm_activate_fn", None)
-    if callable(activate):
-        activate(new)
+    if hasattr(runner, "engine"):
+        runner.engine = new
     return new, None
 
 
@@ -1050,7 +1079,7 @@ def _floors_hold(priced: Any, observed: Any, opening_config: Any = None,
       KV-cache dtype or quantization. Once a kept lever changes any of those,
       the running engine is not the one the floors stand for, and re-pricing
       would not help because pricing does not read them. The engine's own
-      ``gitm_llm_kwargs`` are compared, opening against running.
+      ``config`` is compared, opening against running.
     * **The batch.** Load moves it even with the settings unchanged. Both sides
       come from :func:`_batch_config_from_stats`, the same derivation.
 
@@ -1103,6 +1132,8 @@ def _recapture(
     run and the tracer being unavailable are different events for whoever reads
     the run afterwards, and recording both as "no trace" hides the first.
     """
+    if engine is not None and hasattr(runner, "engine"):
+        runner.engine = engine
     try:
         with (
             capture(path, workload_id=workload, run_id=run_id) as trace,
@@ -1120,6 +1151,26 @@ def _recapture(
         return trace, None, motivated, _batch_config_from_stats(summary)[0]
     except Exception as exc:
         return None, f"capture failed: {exc}", {}, None
+
+
+def _adopt_runner(cfg: LoopConfig, runner: Any) -> bool:
+    """Take the runner's engine, kind and batch into ``cfg``; True when this run owns the engine.
+
+    The kind and batch come along whenever the runner's engine is the one the run uses,
+    including an engine the caller passed in next to its runner.
+    """
+    if runner is None:
+        return False
+    built_here = False
+    if cfg.engine is None:
+        cfg.engine = getattr(runner, "engine", None)
+        built_here = cfg.engine is not None and cfg.workload_runner is None
+    if getattr(runner, "engine", None) is cfg.engine:
+        if cfg.kind is None:
+            cfg.kind = getattr(runner, "kind", None)
+        if cfg.batch is None:
+            cfg.batch = getattr(runner, "batch", None)
+    return built_here
 
 
 def run_loop(cfg: LoopConfig) -> dict[str, Any]:
@@ -1232,10 +1283,9 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
     # Whether this run owns the engine: the loop built the runner from the
     # workload registry, and the engine came with it. A runner the caller
     # passed is the caller's, and so is any engine it carries.
-    engine_built_here = False
-    if cfg.engine is None and runner is not None:
-        cfg.engine = getattr(runner, "engine", None)
-        engine_built_here = cfg.engine is not None and cfg.workload_runner is None
+    engine_built_here = _adopt_runner(cfg, runner)
+    kind = cfg.kind
+    trace_labels = True
 
     # A factory-built runner may know its own workload id better than the
     # guessed/default one above (e.g. a caller passed ``workload_runner``
@@ -1293,8 +1343,8 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
     # not isolated). Rebuild this engine without them and capture again into a
     # fresh trace, so the failed fragment never mixes into the one used.
     opening_swaps: list[dict[str, Any]] = []
-    unlabelled = getattr(cfg.engine, "gitm_unlabelled_rebuild_fn", None)
-    labelled_failed = run_failed_on_engine and getattr(cfg.engine, "gitm_labelled", False)
+    unlabelled = _relaunch(kind, traced=True, labels=False)
+    labelled_failed = run_failed_on_engine and getattr(cfg.engine, "labelled", False)
     # No hook means no fallback: the run stops below, and its reason says so.
     labelled_without_hook = labelled_failed and not callable(unlabelled)
     # The swap shuts the old engine down, so it only replaces an engine this run
@@ -1302,7 +1352,8 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
     labelled_callers_engine = labelled_failed and callable(unlabelled) and not engine_built_here
     if labelled_failed and callable(unlabelled) and engine_built_here:
         labelled_error = runner_error
-        new_engine, err = _swap_engine(cfg.engine, unlabelled)
+        trace_labels = False
+        new_engine, err = _swap_engine(cfg.engine, unlabelled, runner)
         opening_swaps.append({"when": "after the labelled opening run failed",
                               "to": "traced, without layer ranges", "error": err})
         if new_engine is None:
@@ -1456,7 +1507,7 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
     _has_linear_layers = _declares_linear_layers(cfg.engine)
     # The engine the floors are priced for, as it describes itself. A re-rank
     # compares the running engine with this (see _floors_hold).
-    _priced_config = dict(getattr(cfg.engine, "gitm_llm_kwargs", None) or {})
+    _priced_config = dict(getattr(cfg.engine, "config", None) or {})
     _record_graph_basis(degradations, pctx=pctx, batch=_batch, batch_source=_batch_source,
                         sched=sched_summary, graph_default_why=graph_default_why)
     is_moe = family != "dense"
@@ -1710,9 +1761,9 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
     # With a live engine attached, each candidate runs the rollback-gated decode-
     # throughput A/B (LiveEngineApplicator): snapshot baseline tps, apply the
     # candidate, measure candidate tps, keep only on a non-negative delta, else
-    # restore. vLLM EngineArgs are routed through ``engine.gitm_restart_fn``
-    # (if the deployment provides one) because the real engine reads them at
-    # construction time. With no engine it is predict-only (DryRunApplicator):
+    # restore. A knob the engine cannot change live is routed through a fresh
+    # ``kind.launch`` (when the run has an engine kind) because the real engine
+    # reads it at construction time. With no engine it is predict-only (DryRunApplicator):
     # candidates land in the report as unverified (measured_delta=None), never
     # claimed as won.
     # The opening engine carried the tracer for the capture. Every A/B is between
@@ -1742,10 +1793,10 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         if engine_built_here:
             LiveEngineApplicator._shutdown(cfg.engine)
         cfg.engine = None
-    if cfg.engine is not None and getattr(cfg.engine, "gitm_traced", False):
-        untraced = getattr(cfg.engine, "gitm_untraced_rebuild_fn", None)
+    if cfg.engine is not None and getattr(cfg.engine, "traced", False):
+        untraced = _relaunch(kind)
         if callable(untraced):
-            new_engine, err = _swap_engine(cfg.engine, untraced)
+            new_engine, err = _swap_engine(cfg.engine, untraced, runner)
             tracing_swaps.append({"when": "before the first A/B", "to": "untraced",
                                   "error": err})
             if new_engine is None:
@@ -1758,7 +1809,10 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
             else:
                 cfg.engine = new_engine
 
-    live_restart_fn = getattr(cfg.engine, "gitm_restart_fn", None) if cfg.engine else None
+    live_restart_fn = None
+    if cfg.engine is not None and kind is not None:
+        def live_restart_fn(old: Any, values: dict[str, Any]) -> Any:
+            return kind.launch(kind.merge(old.config, values))
     _validation = max(1, int(cfg.validation if cfg.validation is not None
                              else os.environ.get("GITM_VALIDATION", "2")))
     _min_effect = float(os.environ.get("GITM_MIN_EFFECT", "0.01"))
@@ -1791,12 +1845,12 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         # at any realistic gpu_memory_utilization the second one cannot fit: it
         # is what cost the MI355X run 27 of its 29 candidates.
         _restart_mode, _restart_why = resolve_restart_mode(
-            cfg.engine, os.environ.get("GITM_RESTART_MODE"))
+            cfg.engine, os.environ.get("GITM_RESTART_MODE"), _relaunch(kind))
         applicator: Applicator = LiveEngineApplicator(
             cfg.engine,
-            throughput_fn=_engine_throughput_fn(cfg.engine, runner, degradations),
+            throughput_fn=_engine_throughput_fn(cfg.engine, runner, degradations, cfg.batch),
             restart_fn=live_restart_fn,
-            baseline_restart_fn=getattr(cfg.engine, "gitm_baseline_restart_fn", None),
+            baseline_restart_fn=_relaunch(kind),
             restart_mode=_restart_mode,
             reps=_reps,
             # Compatibility escape hatch for custom scheduling-classified knobs
@@ -1827,7 +1881,7 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         # measure a rebuilt one. Otherwise the floor comes from later
         # re-measurements and the stand-in threshold covers the start.
         try:
-            if callable(getattr(cfg.engine, "gitm_throughput_fn", None)):
+            if cfg.batch is not None:
                 noise_calibration = applicator.calibrate(
                     _validation, deadline_ns=started_ns + int(budget_s * 1e9))
         except RestoreFailed as exc:
@@ -1881,6 +1935,8 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         # replaced cfg.engine, and a prerequisite it turned on (or off) is
         # visible only on the engine the applicator holds.
         engine_now = getattr(applicator, "engine", None) or cfg.engine
+        if kind is not None and engine_now is not None:
+            return kind.rejects(engine_now, values)
         for k in values:
             reason = unmet_prerequisite(engine_now, k)
             if reason is None:
@@ -1948,7 +2004,7 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
     # The configuration every candidate is first measured against, for the
     # end-to-end check after the last one (_final_check).
     original_config = dict(getattr(getattr(applicator, "engine", None),
-                                   "gitm_llm_kwargs", None) or {})
+                                   "config", None) or {})
     reranks: list[dict[str, Any]] = []
     # Set when a candidate's rollback failed. From then on there is no baseline
     # to measure against, so the run stops trying candidates and goes straight
@@ -2031,7 +2087,7 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         # Snapshot the engine config BEFORE the apply: a hot-swap mutates these
         # kwargs in place and a restart replaces the engine outright, so reading
         # them afterwards would report the candidate on both sides of the diff.
-        baseline_cfg = dict(getattr(getattr(applicator, "engine", cfg.engine), "gitm_llm_kwargs", None) or {})
+        baseline_cfg = dict(getattr(getattr(applicator, "engine", cfg.engine), "config", None) or {})
         with degradations.scope(c.spec.name):
             result = apply_intervention(c.spec, applicator, min_keep_delta=0.0)
         measured_under = degradations.measured_under(c.spec.name)
@@ -2147,11 +2203,11 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
             # A/B engines carry no tracer (K-1), so a re-trace first swaps in a
             # traced, eager build of the current configuration, then swaps back.
             eng_now = getattr(applicator, "engine", None)
-            traced_fn = getattr(eng_now, "gitm_traced_rebuild_fn", None)
+            traced_fn = _relaunch(kind, traced=True, labels=trace_labels)
             swap_err: str | None = None
             if (eng_now is not None and injection.active_vendor() is not None
-                    and not getattr(eng_now, "gitm_traced", False) and callable(traced_fn)):
-                traced_engine, swap_err = _swap_engine(eng_now, traced_fn)
+                    and not getattr(eng_now, "traced", False) and callable(traced_fn)):
+                traced_engine, swap_err = _swap_engine(eng_now, traced_fn, runner)
                 tracing_swaps.append({"when": f"re-trace {step}", "to": "traced",
                                       "error": swap_err})
                 fresh, why, motivated_now, batch_now = None, swap_err, {}, None
@@ -2160,8 +2216,7 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
                     fresh, why, motivated_now, batch_now = _recapture(
                         rerank_path, workload=workload, run_id=run_id, runner=runner,
                         engine=traced_engine)
-                    back, swap_err = _swap_engine(
-                        traced_engine, traced_engine.gitm_untraced_rebuild_fn)
+                    back, swap_err = _swap_engine(traced_engine, _relaunch(kind), runner)
                     tracing_swaps.append({"when": f"after re-trace {step}",
                                           "to": "untraced", "error": swap_err})
                     if back is not None:
@@ -2198,7 +2253,7 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
                 elif (moved := _floors_hold(
                         _batch, batch_now, _priced_config,
                         dict(getattr(getattr(applicator, "engine", None),
-                                     "gitm_llm_kwargs", None) or {}))) is not None:
+                                     "config", None) or {}))) is not None:
                     not_targeted = moved
                 else:
                     try:
@@ -2380,7 +2435,7 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
             final_check = {"skipped": f"budget {cfg.budget}: {overrun}"}
         else:
             try:
-                final_check = _final_check(applicator, original_config)
+                final_check = _final_check(applicator, original_config, kind)
             except RestoreFailed as exc:
                 final_check = {"engine_lost": f"could not rebuild a configuration: {exc}"}
             if final_check.get("engine_lost"):

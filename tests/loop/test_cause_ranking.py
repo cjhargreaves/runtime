@@ -68,7 +68,7 @@ def test_the_loop_ranks_by_its_causes_and_records_which(tmp_path, monkeypatch):
     from gitm.optimizer.scheduler_attribution import SchedulerCause
     from gitm.scheduler.loop import LoopConfig, run_loop
     from tests.conftest import make_kernel, make_trace
-    from tests.loop.test_vllm_knobs_and_restart import _FullEngine
+    from tests.loop.test_vllm_knobs_and_restart import _BATCH, _FullEngine
 
     @contextmanager
     def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
@@ -83,8 +83,7 @@ def test_the_loop_ranks_by_its_causes_and_records_which(tmp_path, monkeypatch):
         motivates_knobs=["max_num_seqs"])])
 
     engine = _FullEngine()
-    engine.gitm_throughput_fn = lambda e: float(e.scheduler_config.max_num_seqs)
-    out = run_loop(LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=engine, batch=_BATCH, workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), top_n_interventions=10))
     ranked = json.loads((Path(out["run_dir"]) / "ranked_candidates.json").read_text())
 
@@ -103,7 +102,7 @@ def test_gitm_top_n_sets_how_many_rows_the_run_ranks(tmp_path, monkeypatch):
     import gitm.scheduler.loop as loop
     from gitm.scheduler.loop import LoopConfig, run_loop
     from tests.conftest import make_kernel, make_trace
-    from tests.loop.test_vllm_knobs_and_restart import _FullEngine
+    from tests.loop.test_vllm_knobs_and_restart import _BATCH, _FullEngine
 
     @contextmanager
     def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
@@ -124,8 +123,7 @@ def test_gitm_top_n_sets_how_many_rows_the_run_ranks(tmp_path, monkeypatch):
     monkeypatch.setenv("GITM_TOP_N", "12")
 
     engine = _FullEngine()
-    engine.gitm_throughput_fn = lambda e: float(e.scheduler_config.max_num_seqs)
-    run_loop(LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
+    run_loop(LoopConfig(engine=engine, batch=_BATCH, workload="vllm-decode", budget="24h",
                         scratch=str(tmp_path)))
     assert asked and asked[0] == 12
 

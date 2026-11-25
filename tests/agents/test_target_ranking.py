@@ -110,7 +110,7 @@ def test_a_run_whose_floors_were_not_priced_says_so(tmp_path, monkeypatch):
     import gitm.scheduler.loop as loop
     from gitm.scheduler.loop import LoopConfig, run_loop
     from tests.conftest import make_kernel, make_trace
-    from tests.loop.test_vllm_knobs_and_restart import _FullEngine
+    from tests.loop.test_vllm_knobs_and_restart import _BATCH, _FullEngine, _FullKind
 
     @contextmanager
     def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
@@ -120,7 +120,8 @@ def test_a_run_whose_floors_were_not_priced_says_so(tmp_path, monkeypatch):
 
     monkeypatch.setattr(loop, "capture", fake_capture)
     monkeypatch.setattr(loop, "sync_device", lambda: None)
-    out = run_loop(LoopConfig(engine=_FullEngine(), workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=_FullEngine(), kind=_FullKind(), batch=_BATCH,
+                              workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), top_n_interventions=5,
                               rerank="recapture"))
     run_dir = Path(out["run_dir"])

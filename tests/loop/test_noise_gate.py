@@ -26,6 +26,7 @@ from gitm.optimizer.apply import (
     apply_intervention,
     mean_noise_factor,
 )
+from tests.loop.test_engine_contract import RestartOnly
 
 
 def _spec(knob: str = "block_size", value=16) -> InterventionSpec:
@@ -46,7 +47,7 @@ class _Box:
 
     def build(self, kind: str):
         self.built.append(kind)
-        e = type("E", (), {})()
+        e = type("E", (RestartOnly,), {})()
         e.kind = kind
         e.tps = self.script[kind].pop(0)
         return e
@@ -257,7 +258,7 @@ def test_the_loop_measures_its_noise_and_says_what_it_used(tmp_path, monkeypatch
     import gitm.scheduler.loop as loop
     from gitm.scheduler.loop import LoopConfig, run_loop
     from tests.conftest import make_kernel, make_trace
-    from tests.loop.test_vllm_knobs_and_restart import _FullEngine
+    from tests.loop.test_vllm_knobs_and_restart import _BATCH, _FullEngine, _FullKind
 
     @contextmanager
     def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
@@ -270,9 +271,8 @@ def test_the_loop_measures_its_noise_and_says_what_it_used(tmp_path, monkeypatch
     # Fake engines only: without this, autoresearch introspects a real vLLM.
     monkeypatch.setitem(sys.modules, "vllm", None)
     engine = _FullEngine()
-    engine.gitm_baseline_restart_fn = lambda old: type(old)(
-        max_num_seqs=old.scheduler_config.max_num_seqs)
-    out = run_loop(LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=engine, kind=_FullKind(), batch=_BATCH,
+                              workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), top_n_interventions=3, validation=2))
     doc = json.loads((Path(out["run_dir"]) / "noise_floor.json").read_text())
     assert doc["validation"] == 2 and len(doc["calibration_samples"]) == 2
@@ -344,30 +344,57 @@ def test_a_hot_swapped_candidate_gets_its_rounds_too():
     """A knob set on the running engine is toggled back and forth, with no
     rebuild, and the threshold is not shrunk for those rounds."""
     state = {"v": 0}
-    engine = type("E", (), {})()
     seen: list[int] = []
+
+    class Live(RestartOnly):
+        def live_range(self, knob):
+            return (0, 1)
+
+        def knob_value(self, name):
+            return state["v"]
+
+        def set_live(self, values):
+            state.update(v=values.get("max_num_seqs", 0))
+            return dict(values)
+
+    engine = Live()
 
     def tps(_e):
         seen.append(state["v"])
         return 1000.0 + 30.0 * state["v"]
 
     app = LiveEngineApplicator(
-        engine, throughput_fn=tps, getter=lambda _e, _k: state["v"],
-        setter=lambda _e, _k, v: state.update(v=v), noise_gate=True, validation=3,
+        engine, throughput_fn=tps, noise_gate=True, validation=3,
         min_effect=0.01, threshold_without_floor=0.02)
     spec = _spec("max_num_seqs", 1)
-    from gitm.optimizer import apply as apply_mod
-
-    orig = apply_mod.knob_kind
-    apply_mod.knob_kind = lambda _k: "scheduling"
-    try:
-        res = apply_intervention(spec, app)
-    finally:
-        apply_mod.knob_kind = orig
+    res = apply_intervention(spec, app)
     assert len(app.last_result.rounds) == 3
     assert seen == [0, 1, 1, 0, 0, 1]                    # A B | B A | A B
     assert res.kept and state["v"] == 1
     assert app.last_result.threshold == pytest.approx(0.02)
+
+
+def test_a_rolled_back_live_change_returns_to_the_last_kept_value():
+    state = {"v": 0}
+
+    class Live(RestartOnly):
+        def live_range(self, knob):
+            return (0, 64)
+
+        def knob_value(self, name):
+            return state["v"]
+
+        def set_live(self, values):
+            state.update(v=values.get("max_num_seqs", 0))
+            return dict(values)
+
+    app = LiveEngineApplicator(Live(), throughput_fn=lambda engine: 1000.0)
+    app.apply(_spec("max_num_seqs", 8))
+    app.commit()
+    app.apply(_spec("max_num_seqs", 32))
+    assert state["v"] == 32
+    app.restore({})
+    assert state["v"] == 8
 
 
 def test_the_loop_skips_calibration_without_an_engine_owned_probe(tmp_path, monkeypatch):
@@ -379,7 +406,7 @@ def test_the_loop_skips_calibration_without_an_engine_owned_probe(tmp_path, monk
     import gitm.scheduler.loop as loop
     from gitm.scheduler.loop import LoopConfig, run_loop
     from tests.conftest import make_kernel, make_trace
-    from tests.loop.test_vllm_knobs_and_restart import _FullEngine
+    from tests.loop.test_vllm_knobs_and_restart import _FullEngine, _FullKind
 
     @contextmanager
     def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
@@ -394,9 +421,7 @@ def test_the_loop_skips_calibration_without_an_engine_owned_probe(tmp_path, monk
     monkeypatch.setattr(loop, "sync_device", lambda: None)
     monkeypatch.setitem(sys.modules, "vllm", None)
     engine = _FullEngine()
-    del engine.gitm_throughput_fn
-    engine.gitm_baseline_restart_fn = lambda old: old
-    out = run_loop(LoopConfig(engine=engine, workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=engine, kind=_FullKind(), workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), top_n_interventions=1))
     assert out["summary"]["status"] != "no_data"           # it reached Phase 4
     assert called == []
@@ -405,8 +430,8 @@ def test_the_loop_skips_calibration_without_an_engine_owned_probe(tmp_path, monk
 def test_a_parallel_baseline_that_dies_mid_validation_is_a_lost_engine():
     """Measuring the resident baseline can take it down (a killed hang). A
     rollback would make that dead engine current and report success."""
-    base = type("E", (), {"kind": "A", "dead": False})()
-    cand = type("E", (), {"kind": "B", "dead": False})()
+    base = type("E", (RestartOnly,), {"kind": "A", "dead": False})()
+    cand = type("E", (RestartOnly,), {"kind": "B", "dead": False})()
     calls = {"A": 0}
     released = []
 
@@ -464,8 +489,8 @@ def test_only_first_measurements_on_a_build_make_aa_samples():
 def test_a_baseline_brought_back_in_parallel_mode_is_not_fresh():
     """A parallel rollback makes the already-measured baseline current again:
     no build happened, so its next measurement is not an A/A sample."""
-    base = type("E", (), {"tps": 1000.0})()
-    cand = type("E", (), {"tps": 900.0})()
+    base = type("E", (RestartOnly,), {"tps": 1000.0})()
+    cand = type("E", (RestartOnly,), {"tps": 900.0})()
     app = LiveEngineApplicator(
         base, throughput_fn=lambda e: e.tps, restart_fn=lambda _o, _v: cand,
         restart_mode="parallel", noise_gate=True, min_effect=0.01,
@@ -552,10 +577,9 @@ def test_an_engine_a_retrace_swaps_in_is_a_fresh_build():
 # --------------------------------------------------------------------------- #
 def _config_engines(speed):
     """Engines whose throughput is a function of their configuration."""
-    class E:
+    class E(RestartOnly):
         def __init__(self, kwargs):
-            self.gitm_llm_kwargs = dict(kwargs)
-            self.gitm_untraced_rebuild_fn = lambda old: E(old.gitm_llm_kwargs)
+            self.config = dict(kwargs)
 
     built: list[dict] = []
 
@@ -563,15 +587,19 @@ def _config_engines(speed):
         built.append(dict(kwargs))
         return E(kwargs)
 
+    class Kind:
+        def launch(self, config, *, traced=False, labels=True):
+            return make(config)
+
     def applicator(start):
         return LiveEngineApplicator(
-            make(start), throughput_fn=lambda e: speed(e.gitm_llm_kwargs),
-            restart_fn=lambda old, kv: make({**old.gitm_llm_kwargs, **kv}),
-            baseline_restart_fn=lambda old: make(old.gitm_llm_kwargs),
+            make(start), throughput_fn=lambda e: speed(e.config),
+            restart_fn=lambda old, kv: make({**old.config, **kv}),
+            baseline_restart_fn=lambda old: make(old.config),
             restart_mode="serial", noise_gate=True, validation=2, min_effect=0.01,
             threshold_without_floor=0.02)
 
-    return applicator, built
+    return applicator, built, Kind()
 
 
 def test_the_final_check_measures_the_end_against_the_start(monkeypatch):
@@ -581,14 +609,14 @@ def test_the_final_check_measures_the_end_against_the_start(monkeypatch):
     def speed(kw):
         return 1000.0 * (1.05 if not kw.get("enforce_eager", True) else 1.0)
 
-    make_app, built = _config_engines(speed)
+    make_app, built, kind = _config_engines(speed)
     app = make_app({"enforce_eager": False, "max_num_seqs": 64})   # where the run ended
-    out = _final_check(app, {"enforce_eager": True, "max_num_seqs": 64})
+    out = _final_check(app, {"enforce_eager": True, "max_num_seqs": 64}, kind)
     assert out["changed"] == {"enforce_eager": False}
     assert out["original_tps"] == pytest.approx(1000.0) and out["final_tps"] == pytest.approx(1050.0)
     assert out["delta"] == pytest.approx(0.05) and out["holds"]
     assert {"enforce_eager": True, "max_num_seqs": 64} in built     # the original was rebuilt
-    assert out["ends_on"] == "final" and app.engine.gitm_llm_kwargs["enforce_eager"] is False
+    assert out["ends_on"] == "final" and app.engine.config["enforce_eager"] is False
     md = _final_check_md(out)
     assert "kept, together" in md and "ends on the combined configuration" in md
 
@@ -597,13 +625,13 @@ def test_a_final_configuration_that_does_not_hold_up_says_so(monkeypatch):
     from gitm.scheduler.loop import _final_check, _final_check_md
 
     monkeypatch.setattr(LiveEngineApplicator, "_shutdown", staticmethod(lambda e: None))
-    make_app, _ = _config_engines(lambda kw: 1000.0)               # nothing changes speed
+    make_app, _, kind = _config_engines(lambda kw: 1000.0)               # nothing changes speed
     app = make_app({"block_size": 32})
-    out = _final_check(app, {"block_size": 16})
+    out = _final_check(app, {"block_size": 16}, kind)
     assert out["delta"] == pytest.approx(0.0) and not out["holds"]
     # The combination was rolled back: the run returns the original, and the
     # report must not present the combination's speed as the final engine's.
-    assert out["ends_on"] == "original" and app.engine.gitm_llm_kwargs == {"block_size": 16}
+    assert out["ends_on"] == "original" and app.engine.config == {"block_size": 16}
     md = _final_check_md(out)
     assert "rolled back" in md and "ends on the configuration it started from" in md
     assert "this run ends with" not in md
@@ -612,8 +640,8 @@ def test_a_final_configuration_that_does_not_hold_up_says_so(monkeypatch):
 def test_no_final_check_when_nothing_was_kept():
     from gitm.scheduler.loop import _final_check
 
-    make_app, built = _config_engines(lambda kw: 1000.0)
-    out = _final_check(make_app({"block_size": 16}), {"block_size": 16})
+    make_app, built, kind = _config_engines(lambda kw: 1000.0)
+    out = _final_check(make_app({"block_size": 16}), {"block_size": 16}, kind)
     assert "skipped" in out and len(built) == 1                     # nothing rebuilt
 
 
@@ -622,14 +650,14 @@ def test_a_final_check_that_cannot_rebuild_reports_a_lost_engine(monkeypatch):
     from gitm.scheduler.loop import _final_check
 
     monkeypatch.setattr(LiveEngineApplicator, "_shutdown", staticmethod(lambda e: None))
-    make_app, _ = _config_engines(lambda kw: 1000.0)
+    make_app, _, kind = _config_engines(lambda kw: 1000.0)
     app = make_app({"block_size": 32})
 
-    def broken(_old):
+    def broken(config, **flags):
         raise TimeoutError("engine build ran past 3600s")
 
-    app.engine.gitm_untraced_rebuild_fn = broken
-    out = _final_check(app, {"block_size": 16})
+    kind.launch = broken
+    out = _final_check(app, {"block_size": 16}, kind)
     assert "TimeoutError" in out["engine_lost"] and app.engine is None
 
 
@@ -644,8 +672,8 @@ def test_a_final_check_that_loses_its_baseline_reports_a_lost_engine(monkeypatch
     monkeypatch.setattr(loop_mod, "apply_intervention", lambda *a, **kw: ApplyResult(
         True, rolled_back=False, measured_delta=None,
         error="restore failed: baseline decode timed out", restore_failed=True))
-    make_app, _ = _config_engines(lambda kw: 1000.0)
-    out = _final_check(make_app({"block_size": 32}), {"block_size": 16})
+    make_app, _, kind = _config_engines(lambda kw: 1000.0)
+    out = _final_check(make_app({"block_size": 32}), {"block_size": 16}, kind)
     assert "baseline decode timed out" in out["engine_lost"]
 
 
@@ -653,8 +681,8 @@ def test_a_final_check_that_loses_its_baseline_reports_a_lost_engine(monkeypatch
 # candidates that change nothing                                               #
 # --------------------------------------------------------------------------- #
 def _engine(**kwargs):
-    e = type("E", (), {})()
-    e.gitm_llm_kwargs = dict(kwargs)
+    e = type("E", (RestartOnly,), {})()
+    e.config = dict(kwargs)
     return e
 
 
@@ -735,7 +763,7 @@ def test_reps_reach_the_measurement_and_are_recorded(tmp_path, monkeypatch):
     import gitm.scheduler.loop as loop
     from gitm.scheduler.loop import LoopConfig, run_loop
     from tests.conftest import make_kernel, make_trace
-    from tests.loop.test_vllm_knobs_and_restart import _FullEngine
+    from tests.loop.test_vllm_knobs_and_restart import _BATCH, _FullEngine, _FullKind
 
     @contextmanager
     def fake_capture(out_path, *, workload_id="w", fingerprint="f", run_id=None):
@@ -755,7 +783,8 @@ def test_reps_reach_the_measurement_and_are_recorded(tmp_path, monkeypatch):
 
     monkeypatch.setattr(LiveEngineApplicator, "__init__", spy)
     monkeypatch.setenv("GITM_AB_REPS", "5")                      # the flag wins over it
-    out = run_loop(LoopConfig(engine=_FullEngine(), workload="vllm-decode", budget="24h",
+    out = run_loop(LoopConfig(engine=_FullEngine(), kind=_FullKind(), batch=_BATCH,
+                              workload="vllm-decode", budget="24h",
                               scratch=str(tmp_path), top_n_interventions=2, reps=3))
     assert seen == [3]
     assert out["summary"]["reps"] == 3

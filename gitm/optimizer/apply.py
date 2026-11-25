@@ -20,7 +20,6 @@ The live vLLM/engine applicator implements the same three methods (roadmap).
 from __future__ import annotations
 
 import copy
-import gc
 import math
 import threading
 import time
@@ -32,8 +31,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import yaml
 
+from gitm.engines.interface import EngineLost, SleepableEngine
 from gitm.kernels.spec import InterventionSpec
-from gitm.optimizer.vllm_knobs import get_knob, knob_kind, set_knob
 
 if TYPE_CHECKING:
     from gitm.safety.audit import AuditLog
@@ -69,7 +68,7 @@ class ApplyResult:
         return self.applied and not self.rolled_back and not self.restore_failed
 
 
-class EngineTimeout(RuntimeError):
+class EngineTimeout(EngineLost):
     """An engine call ran past its deadline and the engine's processes were killed.
 
     Raised by the workload's watchdog (K-2). The engine it was raised for is
@@ -590,14 +589,14 @@ def gpu_fraction(engine: Any) -> float | None:
     number we need is the one the *next* engine will ask for, which is this one
     by construction: a restart candidate inherits the baseline's kwargs.
 
-    Two absences that are not the same. An engine with ``gitm_llm_kwargs`` and no
-    ``gpu_memory_utilization`` in them is one gitm built without an explicit cap,
+    Two absences that are not the same. An engine whose ``config`` has no
+    ``gpu_memory_utilization`` is one gitm launched without an explicit cap,
     so it holds vLLM's own default — which is the case the MI355X run was in.
-    An engine with no ``gitm_llm_kwargs`` at all is somebody else's handle, and
+    An engine with no ``config`` at all is somebody else's handle, and
     what it holds is genuinely unknown; guessing the default there would refuse
     a restart on a number nobody supplied.
     """
-    kwargs = getattr(engine, "gitm_llm_kwargs", None)
+    kwargs = getattr(engine, "config", None)
     if kwargs is None:
         return None
     try:
@@ -719,7 +718,7 @@ def resolve_restart_mode(
                 "restart_mode must be 'parallel', 'serial' or 'sleep_swap', "
                 f"got {requested!r}")
         return requested, "set explicitly"
-    if (baseline_restart_fn or getattr(engine, "gitm_baseline_restart_fn", None)) is None:
+    if baseline_restart_fn is None:
         return "parallel", (
             "no baseline_restart_fn, so serial has nothing to rebuild the "
             "baseline with")
@@ -728,17 +727,16 @@ def resolve_restart_mode(
 
 class LiveEngineApplicator:
     """Apply a knob (or a joint set — see ``InterventionSpec.knobs``) to a live
-    (vLLM) engine, gated by a real decode-throughput A/B.
+    engine (:mod:`gitm.engines.interface`), gated by a real decode-throughput A/B.
 
-    Routes by knob taxonomy (:mod:`gitm.optimizer.vllm_knobs`):
+    Routes by what the engine says it can change without a restart:
 
-    * **scheduling** knobs are rare deployment-specific live controls. A joint
-      candidate whose knobs are ALL scheduling is hot-swapped as one set.
-      The curated vLLM EngineArg map intentionally treats scheduler-looking
-      EngineArgs as structural because vLLM reads them at construction time.
-    * **structural** knobs (parallelism, dtype, quantization, block size, …) can
-      only take effect on a fresh engine, so they (or a joint set containing
-      any structural knob) are routed through
+    * a joint candidate whose knobs ALL have a ``live_range`` on the engine is
+      hot-swapped as one set through ``set_live``, and reverted by setting
+      the values ``knob_value`` read before the change.
+    * every other knob (parallelism, dtype, quantization, block size, …) can
+      only take effect on a fresh engine, so it (or a joint set containing
+      any such knob) is routed through
       ``restart_fn(engine, {knob: value, ...}) -> new_engine``: the candidate
       engine replaces the live one for the A/B, and restore swaps the original
       back (shutting the candidate down best-effort). With no ``restart_fn`` a
@@ -752,8 +750,7 @@ class LiveEngineApplicator:
     rolled back via ``restore``.
 
     ``throughput_fn(engine) -> tokens_per_second`` is injected (the caller owns
-    what "a decode" means). ``getter``/``setter`` default to the knob-taxonomy
-    resolver and are overridable for engines that gate config behind methods.
+    what "a decode" means).
     """
 
     def __init__(
@@ -764,8 +761,6 @@ class LiveEngineApplicator:
         restart_fn: Callable[[Any, dict[str, Any]], Any] | None = None,
         baseline_restart_fn: Callable[[Any], Any] | None = None,
         restart_mode: str | None = None,
-        getter: Callable[[Any, str], Any] | None = None,
-        setter: Callable[[Any, str, Any], None] | None = None,
         reps: int = 1,
         force_restart: bool = False,
         noise_gate: bool = False,
@@ -781,12 +776,7 @@ class LiveEngineApplicator:
         self._unmeasured_build = True
         self._last_measure_fresh = False
         self._tps = throughput_fn
-        # The engine's own hook is the fallback, so a caller handing over an
-        # engine gitm built need not re-pass what is already on it. One effective
-        # callback, and the mode is decided from that same one rather than from a
-        # second source that can disagree with it.
-        self._baseline_restart_fn = baseline_restart_fn or getattr(
-            engine, "gitm_baseline_restart_fn", None)
+        self._baseline_restart_fn = baseline_restart_fn
         # None means "work it out from this engine", so the choice is made by one
         # rule wherever an applicator is built. Defaulting the parameter to
         # "parallel" put the trap one level below the loop: a direct caller got
@@ -818,8 +808,6 @@ class LiveEngineApplicator:
                     f"baseline first, or build with GITM_VLLM_GPU_MEM<=0.50")
         self._restart_fn = restart_fn
         self._restart_mode = restart_mode
-        self._getter = getter or get_knob
-        self._setter = setter or set_knob
         self._reps = max(1, reps)
         # force_restart is kept for custom deployments that still classify a
         # knob as scheduling but want to measure it through the restart path.
@@ -847,7 +835,7 @@ class LiveEngineApplicator:
         # generation: from then on the baseline is a different configuration.
         self._generation = 0
         self._last_baseline: tuple[int, int, float] | None = None
-        # Restore record: ("hotswap", knob, old_value) | ("restart", old_engine) |
+        # Restore record: ("hotswap",) | ("restart", old_engine) |
         # ("serial_restart", restore_baseline_fn) |
         # ("sleep_swap", baseline, candidate_or_None) | None.
         self._prev: tuple[Any, ...] | None = None
@@ -981,18 +969,10 @@ class LiveEngineApplicator:
         if not values or any(v is None for v in values.values()):
             raise ValueError(f"intervention {spec.name!r} has no value(s) to set")
 
-        if not self._force_restart and all(knob_kind(k) == "scheduling" for k in values):
-            # Record each restore point only after its successful set, so a
-            # later setter raising only leaves what was actually changed to undo.
-            applied: dict[str, Any] = {}
-            self._prev = ("hotswap", applied)
-            for knob, value in values.items():
-                try:
-                    prev = self._getter(self.engine, knob)
-                except AttributeError:
-                    prev = None
-                self._setter(self.engine, knob, value)
-                applied[knob] = prev
+        if not self._force_restart and all(
+                self.engine.live_range(knob) is not None for knob in values):
+            self._prev = ("hotswap", {knob: self.engine.knob_value(knob) for knob in values})
+            self.engine.set_live(values)
             return
 
         # >=1 structural knob — the set can only take effect together via a
@@ -1014,7 +994,6 @@ class LiveEngineApplicator:
                 if new_engine is not None:
                     self.engine = new_engine
                     self._unmeasured_build = True
-                    self._activate(new_engine)
                     return
                 # Fell back: the baseline has been released, and this candidate
                 # is measured as a plain serial restart.
@@ -1050,7 +1029,6 @@ class LiveEngineApplicator:
             )
         self.engine = new_engine
         self._unmeasured_build = True
-        self._activate(new_engine)
         if self._restart_mode not in _SERIAL_MODES:
             self._prev = ("restart", old_engine)
 
@@ -1068,15 +1046,9 @@ class LiveEngineApplicator:
                                "fallback": None, "sleep_s": [], "wake_s": []}
         self.swap_log.append(rec)
         self._swap_rec = rec
-        kwargs = getattr(base, "gitm_llm_kwargs", None)
         why: str | None = None
-        if not callable(getattr(base, "sleep", None)) or not callable(
-                getattr(base, "wake_up", None)):
-            why = "the baseline engine has no sleep()/wake_up()"
-        elif getattr(base, "gitm_traced", False):
-            why = "the baseline is a traced engine, built without sleep mode"
-        elif kwargs is not None and not kwargs.get("enable_sleep_mode"):
-            why = "the baseline was not built with enable_sleep_mode=True"
+        if not isinstance(base, SleepableEngine):
+            why = "the baseline engine cannot sleep"
         if why is None:
             why = self._host_cannot_hold(base)
         if why is None:
@@ -1114,15 +1086,11 @@ class LiveEngineApplicator:
         Kimi K2.6 that is about 1.8 TiB against a default Slurm limit of 1.6
         TiB: the second sleep was killed by the OOM killer mid-copy, and the
         baseline could not be woken. Asked of the engine's own
-        ``gitm_sleep_host_room_fn`` -> ``(headroom, bytes_per_engine)``; an
-        engine without one, or a reading that is unavailable, is left to the
-        sleep itself to decide.
+        ``sleep_host_room()`` -> ``(headroom, bytes_per_engine)``; a reading
+        that is unavailable is left to the sleep itself to decide.
         """
-        room_fn = getattr(base, "gitm_sleep_host_room_fn", None)
-        if not callable(room_fn):
-            return None
         try:
-            room = room_fn(base)
+            room = base.sleep_host_room()
         except Exception:
             return None
         if room is None:
@@ -1141,23 +1109,22 @@ class LiveEngineApplicator:
 
         vLLM starts an engine only if free device memory is at least
         ``gpu_memory_utilization`` of the total. Asked of the engine's own
-        ``gitm_free_gpu_fraction_fn`` (it reads the device without a CUDA
-        context in this process); an engine without one, or a reading that is
-        unavailable, is left to the build to decide.
+        ``free_gpu_fraction()`` (it reads the device without a CUDA context in
+        this process); a reading that is unavailable is left to the build to
+        decide.
         """
-        free_fn = getattr(base, "gitm_free_gpu_fraction_fn", None)
         need = gpu_fraction(base)
         if "gpu_memory_utilization" in values:
             try:
                 need = float(values["gpu_memory_utilization"])
             except (TypeError, ValueError):
                 pass
-        if not callable(free_fn) or need is None:
+        if need is None:
             return None
         try:
             # The candidate's own settings: a lever that changes
             # tensor_parallel_size runs on a different set of GPUs.
-            free = free_fn(base, values)
+            free = base.free_gpu_fraction(values)
         except Exception:
             return None
         if free is None or free >= need:
@@ -1166,25 +1133,14 @@ class LiveEngineApplicator:
                 f"the candidate asks for gpu_memory_utilization={need:.2f}")
 
     def _sleep(self, engine: Any) -> None:
-        # ``gitm_sleep_fn`` / ``gitm_wake_fn`` bound the call with the workload's
-        # watchdog: a hung sleep or wake-up raises EngineTimeout with the engine's
-        # workers killed, instead of blocking the loop before any rollback can run.
         self._sleeping[id(engine)] = engine     # before: a failed sleep is still released
         t0 = time.perf_counter()
-        fn = getattr(engine, "gitm_sleep_fn", None)
-        if fn is not None:
-            fn(engine)
-        else:
-            engine.sleep(level=1)
+        engine.sleep()
         self._swap_rec["sleep_s"].append(round(time.perf_counter() - t0, 3))
 
     def _wake(self, engine: Any) -> None:
         t0 = time.perf_counter()
-        fn = getattr(engine, "gitm_wake_fn", None)
-        if fn is not None:
-            fn(engine)
-        else:
-            engine.wake_up()
+        engine.wake()
         self._sleeping.pop(id(engine), None)
         self._swap_rec["wake_s"].append(round(time.perf_counter() - t0, 3))
 
@@ -1204,7 +1160,6 @@ class LiveEngineApplicator:
         self._wake(target)
         self.engine = target
         self._unmeasured_build = False
-        self._activate(target)
 
     def close(self) -> None:
         """Shut down every engine still asleep.
@@ -1228,16 +1183,13 @@ class LiveEngineApplicator:
             return
         tag = self._prev[0]
         if tag == "hotswap":
-            _, applied = self._prev
-            for knob, old in applied.items():
-                self._setter(self.engine, knob, old)
+            self.engine.set_live(self._prev[1])
         elif tag == "restart":
             _, old_engine = self._prev
             self._shutdown(self.engine)  # drop the candidate engine we built
             self.engine = old_engine
             # Not a build: the baseline that was already measured comes back.
             self._unmeasured_build = False
-            self._activate(old_engine)
         elif tag == "serial_restart":
             _, restore_baseline = self._prev
             self._shutdown(self.engine)  # drop the candidate engine we built
@@ -1277,7 +1229,6 @@ class LiveEngineApplicator:
         self.engine = base
         # Not a build: the baseline that was already measured comes back.
         self._unmeasured_build = False
-        self._activate(base)
 
     def _rebuild_baseline(self, restore_baseline: Callable[[], Any], cause: str) -> None:
         """Build the baseline engine again after a serial restart, and make it live.
@@ -1287,10 +1238,6 @@ class LiveEngineApplicator:
         trying it a second time from ``restore()`` fails the same way — that
         second attempt, with nothing around it to catch it, is what used to end
         the run without a report.
-
-        Activated as well as assigned. The workload runner drives whichever
-        engine was last activated, so a rebuilt baseline that is only assigned
-        here leaves the runner on the engine that was just shut down.
         """
         self._prev = None
         try:
@@ -1302,7 +1249,6 @@ class LiveEngineApplicator:
             self.engine = None
             raise RestoreFailed(
                 f"could not rebuild the baseline engine ({cause}): {exc}") from exc
-        self._activate(self.engine)
 
     def install(self, engine: Any) -> None:
         """Make ``engine``, built outside the applicator, the running one.
@@ -1321,7 +1267,6 @@ class LiveEngineApplicator:
         applicator, the baseline: a fresh build, and not an A/A partner for the
         configuration that ran before it."""
         self.install(engine)
-        self._activate(engine)
         self._prev = None
         self._generation += 1
         self._last_baseline = None
@@ -1351,56 +1296,14 @@ class LiveEngineApplicator:
         self._last_baseline = None
 
     @staticmethod
-    def _activate(engine: Any) -> None:
-        fn = getattr(engine, "gitm_activate_fn", None)
-        if callable(fn):
-            try:
-                fn(engine)
-            except Exception:
-                pass
-
-    @staticmethod
     def _shutdown(engine: Any) -> None:
-        """Best-effort release of an engine before/after a restart A/B.
-
-        Never raises (a failed release must not abort the A/B), but every failed
-        step is warned: a swallowed failure looks exactly like a clean release,
-        and the next engine build is what pays for it.
-        """
-        custom = getattr(engine, "gitm_shutdown_fn", None)
-        released = False
-        if callable(custom):
-            try:
-                custom(engine)
-                released = True
-            except Exception as exc:
-                _warn_release("gitm_shutdown_fn", exc)
-
-        # Generic shutdown only as a fallback: after a working gitm_shutdown_fn
-        # it would tear down a released engine twice, and warn when that fails.
-        for path in () if released else ("shutdown", "llm_engine.shutdown", "engine.shutdown"):
-            obj: Any = engine
-            for attr in path.split("."):
-                obj = getattr(obj, attr, None)
-                if obj is None:
-                    break
-            if callable(obj):
-                try:
-                    obj()
-                except Exception as exc:
-                    _warn_release(path, exc)
-                break
-        gc.collect()
+        """Release an engine before or after a restart A/B. Never raises."""
+        if engine is None:
+            return
         try:
-            import torch
-        except ImportError:
-            return  # CPU-only box: nothing to empty
-        try:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
+            engine.stop()
         except Exception as exc:
-            _warn_release("cuda cache release", exc)
+            _warn_release("stop", exc)
 
     def measure(self, spec: InterventionSpec) -> float | None:
         baseline = self._baseline_tps if self._baseline_tps is not None else self._bench_stats()[0]
@@ -1557,8 +1460,7 @@ class LiveEngineApplicator:
     _state_is_baseline = False
 
     def _set_knobs(self, values: dict[str, Any]) -> None:
-        for knob, value in values.items():
-            self._setter(self.engine, knob, value)
+        self.engine.set_live(values)
         self._state_is_baseline = False
 
     def _rounds_in_place(self, spec: InterventionSpec,
@@ -1586,8 +1488,7 @@ class LiveEngineApplicator:
             elif k % 2 == 0:
                 # B then A: put the old values back for the baseline half.
                 b = self._bench_stats()[0]
-                for knob, old_value in self._prev[1].items():
-                    self._setter(self.engine, knob, old_value)
+                self.engine.set_live(self._prev[1])
                 self._state_is_baseline = True
                 a = self._bench_stats()[0]
             else:
@@ -1632,7 +1533,6 @@ class LiveEngineApplicator:
             raise
         self.engine = new_engine
         self._unmeasured_build = True
-        self._activate(new_engine)
 
 
 def apply_intervention_from_file(

@@ -10,6 +10,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from gitm.optimizer.apply import LiveEngineApplicator
+from tests.loop.test_engine_contract import RestartOnly
 
 _ENGINE_ARG_KNOB = SimpleNamespace(knob="max_num_seqs", value=256)
 
@@ -22,7 +23,7 @@ def test_engine_arg_rebuilds_by_default():
         return SimpleNamespace(name="candidate")
 
     app = LiveEngineApplicator(
-        SimpleNamespace(name="baseline"),
+        RestartOnly(),
         throughput_fn=lambda _e: 100.0,
         restart_fn=restart,
     )
@@ -34,17 +35,20 @@ def test_engine_arg_rebuilds_by_default():
 
 def test_unknown_knob_defaults_to_restart_not_hotswap():
     built: list[dict] = []
-    sets: list[tuple[str, object]] = []
+    sets: list[dict] = []
+
+    class Baseline(RestartOnly):
+        def set_live(self, values):
+            sets.append(dict(values))
+            return {}
 
     def restart(_engine, knob_values):
         built.append(dict(knob_values))
         return SimpleNamespace(name="candidate")
 
     app = LiveEngineApplicator(
-        SimpleNamespace(name="baseline"),
+        Baseline(),
         throughput_fn=lambda _e: 100.0,
-        getter=lambda _e, _k: None,
-        setter=lambda _e, k, v: sets.append((k, v)),
         restart_fn=restart,
     )
     app.snapshot()

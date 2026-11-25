@@ -72,6 +72,10 @@ def optimize(
     passed) is released before this returns; one that came from the caller
     stays the caller's to release.
     """
+    if engine is not None and not hasattr(engine, "live_range"):
+        from gitm.engines.vllm import attached
+
+        engine = attached(engine)
     cfg = LoopConfig(
         engine=engine,
         workload=workload,

@@ -154,6 +154,29 @@ def test_the_dense_reader_descends_through_the_wrapper():
     assert spec.n_layers == 61
 
 
+def test_the_explained_reader_descends_through_the_wrapper():
+    from gitm.scheduler.loop import _model_spec_from_hf_explained
+
+    inner = _Cfg(hidden_size=7168, num_hidden_layers=61, num_attention_heads=128,
+                 num_key_value_heads=128, intermediate_size=18432, vocab_size=163840)
+    wrapped = _Cfg(architectures=["KimiForConditionalGeneration"], text_config=inner)
+
+    spec, why = _model_spec_from_hf_explained(wrapped)
+
+    assert why is None
+    assert spec.hidden == 7168
+    assert spec.n_layers == 61
+
+
+def test_the_explained_reader_names_a_field_missing_under_the_wrapper():
+    from gitm.scheduler.loop import _model_spec_from_hf_explained
+
+    wrapped = _Cfg(architectures=["KimiForConditionalGeneration"],
+                   text_config=_Cfg(hidden_size=7168, num_attention_heads=128))
+
+    assert _model_spec_from_hf_explained(wrapped) == (None, "HF config has no 'num_hidden_layers'")
+
+
 def test_an_unwrapped_config_object_still_reads():
     from gitm.scheduler.loop import _model_spec_from_hf
 

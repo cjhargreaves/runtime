@@ -503,9 +503,6 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     if os.environ.get("GITM_VLLM_SYNTHETIC") == "1":
         return _vllm_synthetic_runner(n_prompts, max_tokens)
 
-    import time
-
-    from gitm.optimizer.vllm_knobs import engine_kwargs
     from gitm.tracer import injection
 
     # Spawn is what gives a ROCm EngineCore its profiler back (P1-1), but it is
@@ -596,24 +593,11 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
             raise ValueError("GITM_VLLM_EXTRA_JSON must be a JSON object of LLM() kwargs")
         _base_kwargs.update(extra)
 
-    engine_ref: dict[str, Any] = {}
     # ids of engines built and not yet shut down. In parallel restart mode two
     # are live at once, sharing this process's distributed state.
     live_engines: set[int] = set()
-    # Set once a labelled traced engine has failed and the loop fell back to an
-    # unlabelled one (_unlabelled_rebuild): every later re-trace stays
-    # unlabelled, so the run never walks into the same failure twice.
-    labels_dropped = {"off": False}
-
     def _shutdown_engine(engine: Any) -> None:
         live_engines.discard(id(engine))
-        if engine_ref.get("engine") is engine:
-            engine_ref["engine"] = None
-        try:
-            if getattr(run, "engine", None) is engine:
-                run.engine = None
-        except NameError:
-            pass
 
         for path in (
             "shutdown",
@@ -706,22 +690,13 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         except Exception as exc:
             _warn_release("cuda cache release", exc)
 
-    def _activate_engine(engine: Any) -> None:
-        engine_ref["engine"] = engine
-        try:
-            run.engine = engine
-        except NameError:
-            pass
-
     # Whether this run is traced at all. Only engines that are actually traced
     # carry the collector (K-1): the opening engine, and a re-trace's engine. A
     # candidate or baseline that is only A/B-measured is built without it.
     tracing = injection.active_vendor() is not None
-    # The loop's hooks, attached to every engine built here rather than only the
-    # first: the loop may swap in a rebuilt baseline and read them off that.
-    hooks: dict[str, Any] = {}
 
-    def _build_engine(kwargs: dict[str, Any], *, traced: bool = False) -> Any:
+    def _build_engine(kwargs: dict[str, Any], *, traced: bool = False,
+                      labels: bool = True) -> Any:
         # Sampled either side of the build so this engine knows which workers
         # are its own. In parallel restart mode two engines are up at once and
         # their workers share a name, so ownership is the only thing that keeps
@@ -749,15 +724,15 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         # decided on untraced engines, which keep vLLM's default.
         #
         # On for AMD as well (rocTX through rocprofiler-sdk). If a labelled
-        # opening run fails, the loop rebuilds this engine without the ranges
-        # (gitm_unlabelled_rebuild_fn), captures again, and records that kernels
-        # were identified by name. GITM_VLLM_NVTX=0 skips the ranges outright.
+        # opening run fails, the loop launches this engine again with
+        # labels=False, captures again, and records that kernels were identified
+        # by name. GITM_VLLM_NVTX=0 skips the ranges outright.
         # The measurements behind this: docs/loop.md, "On for AMD too".
-        nvtx = (traced and tracing and not labels_dropped["off"]
+        nvtx = (traced and tracing and labels
                 and os.environ.get("GITM_VLLM_NVTX", "1") != "0")
         if nvtx:
             build_kwargs = {**build_kwargs, "enable_layerwise_nvtx_tracing": True}
-        elif traced and labels_dropped["off"]:
+        elif traced and not labels:
             # Off for good, even when GITM_VLLM_EXTRA_JSON asked for the ranges:
             # the fallback must not rebuild the engine that just failed.
             build_kwargs = {**build_kwargs, "enable_layerwise_nvtx_tracing": False}
@@ -771,29 +746,23 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
                 pids=lambda: engine_worker_pids() - before)
         engine.gitm_worker_pids = engine_worker_pids() - before
         live_engines.add(id(engine))
-        engine.gitm_llm_kwargs = dict(kwargs)
         engine.gitm_traced = traced and tracing
         engine.gitm_labelled = bool(build_kwargs.get("enable_layerwise_nvtx_tracing"))
-        engine.gitm_shutdown_fn = _shutdown_engine
-        engine.gitm_activate_fn = _activate_engine
-        for name, fn in hooks.items():
-            setattr(engine, name, fn)
         return engine
 
     # The opening capture is traced, so it runs eager whatever the baseline is,
-    # exactly as a re-trace does (_traced_rebuild): graph replay hides decode
-    # kernels from the tracer, and vLLM's layer ranges fire only in eager mode.
-    # Its recorded configuration stays the baseline's, so the untraced engine
-    # the loop swaps in before the first A/B is stock vLLM (graphs, compile)
-    # unless GITM_VLLM_ENFORCE_EAGER asks otherwise. Every keep then has to beat
-    # the engine people actually run. Forcing eager on the baseline itself made
-    # the loop "find" graph replay against an eager engine it had built.
-    if tracing:
-        llm = _build_engine({**_base_kwargs, "enforce_eager": True}, traced=True)
-        llm.gitm_llm_kwargs = dict(_base_kwargs)
-    else:
-        llm = _build_engine(dict(_base_kwargs), traced=True)
-    _activate_engine(llm)
+    # exactly as a re-trace does: graph replay hides decode kernels from the
+    # tracer, and vLLM's layer ranges fire only in eager mode. Its recorded
+    # configuration stays the baseline's, so the untraced engine the loop
+    # launches before the first A/B is stock vLLM (graphs, compile) unless
+    # GITM_VLLM_ENFORCE_EAGER asks otherwise. Every keep then has to beat the
+    # engine people actually run.
+    from gitm.engines.interface import Batch
+    from gitm.engines.vllm import VLLMKind
+
+    kind = VLLMKind(base=dict(_base_kwargs), build=_build_engine, stop_llm=_shutdown_engine,
+                    sampling_params=SamplingParams, tracing=tracing)
+    engine = kind.launch(kind.base_config(), traced=True)
     traffic = os.environ.get("GITM_VLLM_TRAFFIC")
     traffic_summary: dict[str, Any] | None = None
     if traffic:
@@ -804,8 +773,8 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         # every engine in an A/B does the same work.
         from gitm.traffic.offline import load_batch
 
-        batch = load_batch(traffic, n=n_prompts, vocab_size=_vocab_size(llm),
-                           max_model_len=_max_model_len(llm))
+        batch = load_batch(traffic, n=n_prompts, vocab_size=_vocab_size(engine.llm),
+                           max_model_len=_max_model_len(engine.llm))
         if not batch.output_tokens:
             raise RuntimeError(
                 f"GITM_VLLM_TRAFFIC={traffic}: no usable request "
@@ -813,204 +782,30 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
         traffic_summary = batch.summary()
         warnings.warn(f"gitm: vllm-decode traffic from {traffic}: {traffic_summary}",
                       RuntimeWarning, stacklevel=2)
-        prompts: list[Any] = [{"prompt_token_ids": ids} for ids in batch.prompt_token_ids]
-        params: Any = [SamplingParams(max_tokens=o, temperature=0.0, ignore_eos=True)
-                       for o in batch.output_tokens]
+        decode = Batch(prompts=batch.prompt_token_ids, output_tokens=batch.output_tokens,
+                       ignore_eos=True)
     else:
-        prompts = [f"Benchmark decode prompt {i}." for i in range(n_prompts)]
-        params = SamplingParams(max_tokens=max_tokens, temperature=0.0)
+        decode = Batch(prompts=[f"Benchmark decode prompt {i}." for i in range(n_prompts)],
+                       output_tokens=[max_tokens] * n_prompts)
 
     def run() -> dict[str, Any]:
-        active = engine_ref.get("engine")
-        if active is None:
-            raise RuntimeError("vLLM engine is not active")
-        _cold_prefix_cache(active)
-        outputs = _with_watchdog(
-            lambda: active.generate(prompts, params), what="decode",
-            timeout_s=_timeout_s("GITM_DECODE_TIMEOUT_S", 1800.0),
-            pids=lambda: set(getattr(active, "gitm_worker_pids", ()) or ()))
-        produced = sum(len(o.outputs[0].token_ids) for o in outputs)
-        sync_device()
-        # Per-request lifecycle alongside the token count: the loop turns these
-        # into TTFT/TPOT/goodput. Empty on builds that don't populate metrics.
-        from gitm.tracer.vllm_stats import request_records_from_outputs
-
+        active = run.engine
+        active.reset_prefix_cache()
+        result = active.run(decode)
         return {
-            "prompts": len(prompts),
-            "generated_tokens": produced,
+            "prompts": len(decode.prompts),
+            "generated_tokens": result.tokens,
             "model": model,
             "traffic": traffic_summary,
-            "requests": request_records_from_outputs(outputs),
+            "requests": list(result.requests),
         }
 
-    def _throughput(eng: Any) -> float:
-        """Decode-throughput probe (tokens/sec) for the Phase-4 A/B.
-
-        Runs on WHATEVER engine it is handed — the original for hot-swap knobs, or
-        a restarted engine for structural knobs — so a rebuilt engine is measured
-        on itself, not on the original. (The loop's default probe re-runs the
-        original runner, which cannot measure a restarted engine.)
-        """
-        _cold_prefix_cache(eng)          # outside the timer
-        t0 = time.perf_counter()
-        outs = _with_watchdog(
-            lambda: eng.generate(prompts, params), what="A/B decode",
-            timeout_s=_timeout_s("GITM_DECODE_TIMEOUT_S", 1800.0),
-            pids=lambda: set(getattr(eng, "gitm_worker_pids", ()) or ()))
-        toks = sum(len(o.outputs[0].token_ids) for o in outs)
-        sync_device()
-        return toks / max(time.perf_counter() - t0, 1e-9)
-
-    def _restart(_old_engine: Any, knob_values: dict[str, Any]) -> Any:
-        """Rebuild a fresh vLLM engine with one or more structural knobs changed.
-
-        The restart-apply path for structural levers that can't be hot-swapped on a
-        running engine — most importantly ``kv_cache_dtype=fp8`` and
-        ``quantization``, the real throughput/memory levers for decode. Structural
-        knob names match the vLLM ``LLM`` kwargs (``kv_cache_dtype``,
-        ``gpu_memory_utilization``, ``swap_space``, ``block_size``,
-        ``quantization``, …), so the change is a kwargs update — one entry for a
-        single-knob candidate, more for a joint one (e.g. a prerequisite flag
-        turned on together with the knob it gates). Returns the new engine;
-        ``LiveEngineApplicator`` swaps it in for the A/B and tears it down on
-        restore. Raises on an unsupported knob/value (no fp8 support on this SKU,
-        missing quantized checkpoint) → the candidate is rolled back cleanly,
-        never a silent no-op.
-        """
-        kwargs = dict(getattr(_old_engine, "gitm_llm_kwargs", _base_kwargs))
-        # Through vllm_knobs: a nested knob (speculative decoding) is not an
-        # argument LLM() accepts on its own.
-        kwargs.update(engine_kwargs(knob_values, kwargs))
-        # Give each restarted engine a fresh distributed port so V1 init does not
-        # collide with any prior in-process engine state.
-        os.environ["VLLM_PORT"] = str(_free_port())
-        try:
-            return _build_engine(kwargs)
-        except Exception as exc:
-            # Diagnose the spawn/entrypoint failure specifically — it presents as a
-            # child dying with FileNotFoundError on '<stdin>' or '-c'. Once CUDA is
-            # initialized in the parent, vLLM must build this second engine with
-            # 'spawn', and spawn re-imports __main__ in the child — which only works
-            # if __main__ is an importable file guarded by `if __name__ ==
-            # "__main__"`. gitm keeps the parent CUDA-free (see run()/_throughput) so
-            # fork is used instead, but a caller that initializes CUDA in the parent
-            # reintroduces the spawn path.
-            knobs = ", ".join(knob_values)
-            text = str(exc)
-            if "<stdin>" in text or "spawn" in text.lower() or "run_path" in text:
-                raise RuntimeError(
-                    f"restart candidate for {knobs} could not build its second "
-                    f"engine under the 'spawn' start method: the entrypoint is not "
-                    f"spawn-safe. Run gitm from an importable script guarded by "
-                    f"`if __name__ == \"__main__\":` (not `python -c` or a stdin "
-                    f"heredoc), or avoid initializing CUDA in the parent process. "
-                    f"Root cause: {exc}"
-                ) from exc
-            raise RuntimeError(
-                f"restart candidate for {knobs} failed to build: {exc}"
-            ) from exc
-
-    def _baseline_restart(old_engine: Any) -> Any:
-        kwargs = dict(getattr(old_engine, "gitm_llm_kwargs", _base_kwargs))
-        return _build_engine(kwargs)
-
-    def _traced_rebuild(old_engine: Any) -> Any:
-        """The current configuration, rebuilt with the collector, for a re-trace.
-
-        Forced eager. Graph replay hides decode kernels from the tracer (L-19),
-        and on MI355X the collector's queue interposition can deadlock against
-        it. ``gitm_llm_kwargs`` keeps the configuration as it was, so a rebuild
-        from this engine does not inherit the forced eager mode.
-        """
-        kwargs = dict(getattr(old_engine, "gitm_llm_kwargs", _base_kwargs))
-        engine = _build_engine({**kwargs, "enforce_eager": True}, traced=True)
-        engine.gitm_llm_kwargs = kwargs
-        return engine
-
-    def _free_gpu_fraction(engine: Any,
-                           knob_values: dict[str, Any] | None = None) -> float | None:
-        """The smallest free fraction of device memory across the GPUs an engine
-        built from ``engine``'s kwargs with ``knob_values`` applied would use.
-
-        Through NVML, which needs no CUDA context: the parent stays CUDA-free so
-        vLLM can fork its workers. ``None`` where NVML is unavailable (ROCm, no
-        driver) or the devices cannot be mapped, which leaves the decision to
-        the build itself.
-        """
-        kwargs = dict(getattr(engine, "gitm_llm_kwargs", None) or {})
-        if knob_values:
-            try:
-                kwargs.update(engine_kwargs(knob_values, kwargs))
-            except Exception:  # noqa: BLE001 - the build will report a bad value itself
-                return None
-        infos = _nvml_memory_infos(kwargs)
-        if not infos:
-            return None
-        return min(i.free / i.total for i in infos)
-
-    def _sleep_host_room(engine: Any) -> tuple[int, int] | None:
-        """``(headroom, bytes_per_engine)`` for keeping engines asleep, or ``None``.
-
-        ``headroom`` is the host memory this job can still use (see
-        :func:`_host_headroom_bytes`). ``bytes_per_engine`` is what an engine
-        like this one would put in host memory when it sleeps: the device
-        memory in use on its GPUs now, an upper bound, since the KV cache is
-        dropped rather than copied (about 20% over on Kimi K2.6, measured).
-        ``None`` where either cannot be read.
-        """
-        headroom = _host_headroom_bytes()
-        infos = _nvml_memory_infos(dict(getattr(engine, "gitm_llm_kwargs", None) or {}))
-        if headroom is None or not infos:
-            return None
-        return headroom, sum(i.used for i in infos)
-
-    def _sleep_engine(engine: Any) -> None:
-        _with_watchdog(
-            lambda: engine.sleep(level=1), what="engine sleep",
-            timeout_s=_timeout_s("GITM_SLEEP_TIMEOUT_S", 900.0),
-            pids=lambda: set(getattr(engine, "gitm_worker_pids", ()) or ()))
-
-    def _wake_engine(engine: Any) -> None:
-        _with_watchdog(
-            engine.wake_up, what="engine wake-up",
-            timeout_s=_timeout_s("GITM_SLEEP_TIMEOUT_S", 900.0),
-            pids=lambda: set(getattr(engine, "gitm_worker_pids", ()) or ()))
-
-    def _unlabelled_rebuild(old_engine: Any) -> Any:
-        """The same traced engine without vLLM's layer ranges, for the rest of the run.
-
-        The fallback when a labelled traced engine fails (the loop calls it after
-        a labelled opening run raises): the collector still records every kernel,
-        which it can then identify only by name.
-        """
-        labels_dropped["off"] = True
-        return _traced_rebuild(old_engine)
-
-    # Expose the live engine + its A/B hooks so the loop can (a) sample scheduler
-    # stats and (b) run the Phase-4 decode-throughput A/B on it. ``run.engine`` is
-    # picked up as ``cfg.engine``; the loop reads ``gitm_throughput_fn`` /
-    # ``gitm_restart_fn`` off the engine (gitm.scheduler.loop Phase 4). The restart
-    # hook is what lets structural knobs (fp8 KV cache, quantization) be *measured*
-    # via an engine rebuild instead of rejected; ``gitm_baseline_restart_fn``
-    # rebuilds the baseline for ``restart_mode="serial"``. The hooks are this
-    # runner's own convention: the loop reads them off whichever engine it holds.
-    run.engine = llm
+    run.engine = engine
+    run.kind = kind
+    run.batch = decode
     run.workload_id = "vllm-decode"
-    hooks.update(
-        gitm_free_gpu_fraction_fn=_free_gpu_fraction,
-        gitm_sleep_host_room_fn=_sleep_host_room,
-        gitm_sleep_fn=_sleep_engine,
-        gitm_wake_fn=_wake_engine,
-        gitm_throughput_fn=_throughput,
-        gitm_restart_fn=_restart,
-        gitm_baseline_restart_fn=_baseline_restart,
-        gitm_traced_rebuild_fn=_traced_rebuild,
-        gitm_untraced_rebuild_fn=_baseline_restart,
-        gitm_unlabelled_rebuild_fn=_unlabelled_rebuild,
-    )
-    for name, fn in hooks.items():
-        setattr(llm, name, fn)
     return run
+
 
 def _cold_prefix_cache(llm: Any) -> None:
     """Empty the engine's prefix cache before a measured batch, outside its timer.

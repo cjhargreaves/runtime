@@ -25,6 +25,7 @@ from gitm.optimizer.apply import (
 )
 from gitm.optimizer.degradation import ENGINE_LOST
 from gitm.tracer.schema import KernelEvent, Trace
+from tests.loop.test_engine_contract import RestartOnly
 
 
 def _spec(knob: str = "block_size", value=16) -> InterventionSpec:
@@ -34,14 +35,9 @@ def _spec(knob: str = "block_size", value=16) -> InterventionSpec:
              source="test"))
 
 
-class _Engine:
+class _Engine(RestartOnly):
     def __init__(self, tps: float):
         self._tps = tps
-        self.activated = 0
-
-    @staticmethod
-    def gitm_activate_fn(engine):
-        engine.activated += 1
 
 
 def _tps_of(e):
@@ -177,10 +173,10 @@ def test_serial_rollback_failing_to_rebuild_is_returned():
     app.restore({})
 
 
-def test_serial_baseline_rebuilt_after_a_failed_candidate_is_activated():
-    """The workload runner drives the last-activated engine. A rebuilt baseline
-    that is only assigned leaves it on the engine that was just shut down."""
-    restored = _Engine(100.0)
+def test_serial_baseline_rebuilt_after_a_failed_candidate_is_the_one_measured_next():
+    """The rebuilt baseline is the engine the applicator holds, so the next
+    measurement runs on it and not on the engine that was just shut down."""
+    restored = _Engine(101.0)
 
     def no_candidate(_old, _values):
         raise RuntimeError("candidate OOM")
@@ -190,7 +186,8 @@ def test_serial_baseline_rebuilt_after_a_failed_candidate_is_activated():
     res = apply_intervention(_spec(), app, min_keep_delta=0.0)
 
     assert res.rolled_back and not res.restore_failed
-    assert app.engine is restored and restored.activated == 1
+    assert app.engine is restored
+    assert app.snapshot() == {"baseline_tps": 101.0}
 
 
 # --------------------------------------------------------------------------- #
@@ -655,34 +652,34 @@ def test_a_candidate_whose_decode_times_out_is_rolled_back():
     assert "ran past" in res.error and app.engine is restored
 
 
-def test_shutdown_does_not_repeat_a_working_gitm_shutdown_fn():
-    """gitm_shutdown_fn already released the engine; a second generic shutdown
-    redoes teardown and warns when it fails on the released engine."""
+def test_shutdown_stops_the_engine_once_and_only_warns_when_that_fails():
+    """Releasing an engine is its own stop(). Nothing else is called on it, and
+    a stop() that raises is warned, never raised into the A/B."""
     import warnings
 
     calls = []
 
     class _E:
-        def gitm_shutdown_fn(self, _e):
-            calls.append("custom")
+        def stop(self):
+            calls.append("stop")
 
         def shutdown(self):
-            calls.append("generic")
-            raise RuntimeError("already shut down")
+            calls.append("shutdown")
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         LiveEngineApplicator._shutdown(_E())
-    assert calls == ["custom"]
+    assert calls == ["stop"]
 
     class _Broken(_E):
-        def gitm_shutdown_fn(self, _e):
-            raise RuntimeError("hook failed")
+        def stop(self):
+            calls.append("stop")
+            raise RuntimeError("stop failed")
 
     calls.clear()
-    with pytest.warns(RuntimeWarning):
+    with pytest.warns(RuntimeWarning, match="stop failed"):
         LiveEngineApplicator._shutdown(_Broken())
-    assert calls == ["generic"]  # the fallback still runs when the hook fails
+    assert calls == ["stop"]
 
 
 def test_a_release_that_fails_on_keep_does_not_undo_the_keep():
@@ -757,15 +754,22 @@ def test_a_failed_opening_run_stops_the_run_instead_of_ranking_a_fragment(tmp_pa
     released: list = []
     built: list = []
 
-    class _Engine:
-        gitm_traced = True
+    class _Engine(RestartOnly):
+        traced = True
+        labelled = False
+        config: dict = {}
 
-        def gitm_untraced_rebuild_fn(self, old):
-            built.append("untraced")
+    class _Kind:
+        def rejects(self, engine, knobs):
+            return None
+
+        def launch(self, config, *, traced=False, labels=True):
+            built.append("traced" if traced else "untraced")
             return _Engine()
 
     class _HangingRunner(_Runner):
         engine = _Engine()
+        kind = _Kind()
 
         def __call__(self) -> dict:
             raise TimeoutError("RPC call to sample_tokens timed out")
@@ -794,11 +798,12 @@ def test_a_failed_opening_run_stops_the_run_instead_of_ranking_a_fragment(tmp_pa
 
 def _labelled_opening(tmp_path, monkeypatch, *, unlabelled_fails: bool,
                       rebuild_fails: bool = False, empty: bool = False,
-                      hook: bool = True):
+                      hook: bool = True, retrace: bool = False):
     """A run whose labelled opening engine hangs; ``unlabelled_fails`` decides
     whether the engine rebuilt without layer ranges hangs too, ``rebuild_fails``
     whether it can be built at all, ``empty`` whether the trace holds no
-    kernels, and ``hook`` whether the engine has an unlabelled rebuild hook."""
+    kernels, ``hook`` whether the run has an engine kind to launch with, and
+    ``retrace`` whether the run traces again after its first candidate."""
     from gitm.agents.policy import RankedCandidate
 
     paths: list = []
@@ -811,40 +816,34 @@ def _labelled_opening(tmp_path, monkeypatch, *, unlabelled_fails: bool,
 
     rebuilt: list = []
 
-    class _Engine:
-        gitm_traced = True
+    class _Engine(RestartOnly):
+        config: dict = {}
 
-        def __init__(self, labelled: bool):
-            self.gitm_labelled = labelled
+        def __init__(self, labelled: bool, traced: bool = True):
+            self.labelled = labelled
+            self.traced = traced
 
-        def gitm_unlabelled_rebuild_fn(self, old):
-            rebuilt.append("unlabelled")
-            return _Engine(labelled=False)
+    class _Kind:
+        def rejects(self, engine, knobs):
+            return None
 
-        def gitm_untraced_rebuild_fn(self, old):
-            rebuilt.append("untraced")
-            return _Engine(labelled=False)
-
-    class _NoHookEngine:
-        gitm_traced = True
-        gitm_labelled = True
-
-        def gitm_untraced_rebuild_fn(self, old):
-            rebuilt.append("untraced")
-            return _Engine(labelled=False)
+        def launch(self, config, *, traced=False, labels=True):
+            rebuilt.append("untraced" if not traced else "traced" if labels else "unlabelled")
+            return _Engine(labelled=traced and labels, traced=traced)
 
     holder: dict = {}
 
     class _Runner2(_Runner):
-        engine = _Engine(labelled=True) if hook else _NoHookEngine()
+        engine = _Engine(labelled=True)
+        kind = _Kind() if hook else None
 
         def __call__(self) -> dict:
             live = holder.get("engine", self.engine)
-            if live.gitm_labelled or unlabelled_fails:
+            if live.labelled or unlabelled_fails:
                 raise TimeoutError("RPC call to sample_tokens timed out")
             return {"events": 1}
 
-    def swap(old, build):
+    def swap(old, build, runner=None):
         if rebuild_fails:
             return None, "RuntimeError: HIP out of memory"
         new = build(old)
@@ -854,16 +853,27 @@ def _labelled_opening(tmp_path, monkeypatch, *, unlabelled_fails: bool,
     monkeypatch.setattr(loop, "capture", fake_capture)
     monkeypatch.setattr(loop, "sync_device", lambda: None)
     monkeypatch.setattr(loop, "_swap_engine", swap)
+    names = ["a", "b"] if retrace else ["a"]
     monkeypatch.setattr(loop, "select_interventions", lambda *a, **kw: [
-        RankedCandidate(spec=_spec("a", 1), predicted_delta=0.05)])
-    monkeypatch.setattr(loop, "apply_intervention", lambda *a, **kw: ApplyResult(
-        True, rolled_back=True, measured_delta=-0.01))
+        RankedCandidate(spec=_spec(name, 1), predicted_delta=0.05) for name in names])
+
+    def apply(spec, applicator, **kw):
+        if retrace:
+            names.remove(spec.knob)
+            applicator.install(_Runner2.kind.launch({}))
+        return ApplyResult(True, rolled_back=True, measured_delta=-0.01)
+
+    monkeypatch.setattr(loop, "apply_intervention", apply)
+    if retrace:
+        monkeypatch.setattr(loop, "_RETRACE_ANYWAY_EVERY", 1)
+        monkeypatch.setattr(loop.injection, "active_vendor", lambda: "nvidia")
     monkeypatch.setattr(loop, "autoresearch", lambda *a, **kw: loop.AutoresearchRun(
         bottleneck_class="idle_stall", results=[], target=None))
     monkeypatch.setattr(LiveEngineApplicator, "_shutdown", staticmethod(lambda e: None))
     monkeypatch.setattr(loop, "get_factory", lambda w: lambda cfg: _Runner2())
     out = loop.run_loop(loop.LoopConfig(workload="vllm-decode", budget="5h",
-                                        scratch=str(tmp_path)))
+                                        scratch=str(tmp_path),
+                                        rerank="recapture" if retrace else "off"))
     items = json.loads((Path(out["run_dir"]) / "degradations.json").read_text())["items"]
     tracing_path = Path(out["run_dir"]) / "tracing.json"
     tracing = json.loads(tracing_path.read_text()) if tracing_path.exists() else None
@@ -887,6 +897,17 @@ def test_a_failed_labelled_opening_run_is_captured_again_by_name(tmp_path, monke
     assert not any(d["stage"] == "workload.runner" for d in items)
 
 
+def test_a_later_retrace_stays_without_layer_ranges(tmp_path, monkeypatch):
+    out, paths, rebuilt, items, tracing = _labelled_opening(
+        tmp_path, monkeypatch, unlabelled_fails=False, retrace=True)
+    assert "traced" not in rebuilt
+    assert rebuilt.count("unlabelled") == 2
+    whens = [swap["when"] for swap in tracing["swaps"]]
+    assert whens[0] == "after the labelled opening run failed"
+    assert whens.count("re-trace 1") == 1 and whens.count("after re-trace 1") == 1
+    assert not out["summary"].get("engine_lost")
+
+
 def test_a_run_whose_unlabelled_capture_fails_too_still_stops(tmp_path, monkeypatch):
     out, paths, rebuilt, items, _ = _labelled_opening(
         tmp_path, monkeypatch, unlabelled_fails=True)
@@ -908,8 +929,8 @@ def test_a_failed_rebuild_is_on_record_when_the_trace_is_empty(tmp_path, monkeyp
 
 
 def test_a_labelled_engine_without_the_hook_stops_and_says_why(tmp_path, monkeypatch):
-    """The fallback needs gitm_unlabelled_rebuild_fn. A labelled engine without
-    it stops as before this fallback existed: one capture, no identity
+    """The fallback needs an engine kind to launch with. A labelled engine without
+    one stops as before this fallback existed: one capture, no identity
     degradation, and the reason names the missing hook."""
     out, paths, rebuilt, items, tracing = _labelled_opening(
         tmp_path, monkeypatch, unlabelled_fails=False, hook=False)
@@ -980,21 +1001,27 @@ def test_a_callers_labelled_engine_is_not_swapped_when_the_opening_run_fails(
 
     rebuilt: list = []
 
-    class _LabelledEngine:
-        gitm_traced = True
-        gitm_labelled = True
+    class _LabelledEngine(RestartOnly):
+        traced = True
+        labelled = True
+        config: dict = {}
 
-        def gitm_unlabelled_rebuild_fn(self, old):
+    class _Kind:
+        def rejects(self, engine, knobs):
+            return None
+
+        def launch(self, config, *, traced=False, labels=True):
             rebuilt.append("unlabelled")
             return object()
 
     class _CallersRunner(_Runner):
         engine = _LabelledEngine()
+        kind = _Kind()
 
         def __call__(self) -> dict:
             raise TimeoutError("RPC call to sample_tokens timed out")
 
-    def swap(old, build):
+    def swap(old, build, runner=None):
         rebuilt.append("swap")
         return build(old), None
 

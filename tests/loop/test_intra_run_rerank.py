@@ -141,6 +141,23 @@ def test_the_queue_only_ever_shrinks(tmp_path, captures):
 # --------------------------------------------------------------------------- #
 # a failed re-measurement must not cost the run                                #
 # --------------------------------------------------------------------------- #
+def test_a_recapture_runs_the_workload_on_the_engine_it_is_given(tmp_path, captures):
+    ran_on = []
+
+    class Runner:
+        engine = "stopped"
+
+        def __call__(self):
+            ran_on.append(self.engine)
+            return {"events": 1}
+
+    runner = Runner()
+    trace, why, _, _ = loop._recapture(tmp_path / "again.jsonl", workload="vllm-decode",
+                                       run_id="r", runner=runner, engine="rebuilt")
+    assert why is None and trace is not None
+    assert ran_on == ["rebuilt"] and runner.engine == "rebuilt"
+
+
 def test_a_failed_recapture_keeps_the_order_it_had(tmp_path, monkeypatch):
     """The run has already paid for its trace and its A/Bs. Losing all of that to
     a failed re-measurement would be a worse outcome than not re-ranking."""

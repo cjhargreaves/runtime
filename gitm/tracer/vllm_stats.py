@@ -25,6 +25,7 @@ honest "no engine stats" outcome, never fabricated numbers.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import threading
 import time
@@ -480,7 +481,13 @@ def _max_num_seqs(engine: Any) -> int | None:
     Both halves of that chain were already listed separately and the two were
     never joined, which is the whole of the bug.
     """
-    val = engine_config_value(engine, "scheduler_config", "max_num_seqs")
+    if callable(getattr(engine, "knob_value", None)):
+        try:
+            val = engine.knob_value("max_num_seqs")
+        except Exception:
+            return None
+    else:
+        val = engine_config_value(engine, "scheduler_config", "max_num_seqs")
     return int(val) if isinstance(val, int) and val > 0 else None
 
 
@@ -494,6 +501,11 @@ def read_scheduler_stats(engine: Any, *, t_ns: int = 0) -> SchedulerSample | Non
     """
     if engine is None:
         return None
+    if callable(getattr(engine, "scheduler_stats", None)):
+        sample = dataclasses.replace(engine.scheduler_stats(), t_ns=t_ns)
+        read = any(value is not None for name, value in dataclasses.asdict(sample).items()
+                   if name != "t_ns")
+        return sample if read else None
 
     schedulers = _schedulers(engine)
     sample = SchedulerSample(t_ns=t_ns)

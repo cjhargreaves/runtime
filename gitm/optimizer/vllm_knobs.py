@@ -182,7 +182,14 @@ def get_knob(engine: Any, knob: str) -> Any:
     Falls back to a flat attribute on the engine when the knob isn't in the
     taxonomy or its structured path isn't present (duck-typing across versions
     and test doubles). Raises ``AttributeError`` if nothing resolves.
+
+    An engine from ``gitm.engines`` answers for itself through ``knob_value``.
     """
+    if callable(getattr(engine, "knob_value", None)):
+        try:
+            return engine.knob_value(knob)
+        except KeyError as error:
+            raise AttributeError(f"engine has no knob {knob!r}") from error
     spec = resolve_knob(knob)
     if spec is not None and spec.is_env:
         return os.environ.get(spec.path.split(":", 1)[1])

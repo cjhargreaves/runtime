@@ -12,9 +12,11 @@ from pathlib import Path
 
 import pytest
 
+from gitm.engines.interface import Batch, RunResult
 from gitm.kernels.spec import InterventionSpec
 from gitm.optimizer.preconditions import GateContext, applicable
 from tests.conftest import make_kernel, make_trace
+from tests.loop.test_engine_contract import RestartOnly
 
 
 # --------------------------------------------------------------------------- #
@@ -296,22 +298,38 @@ class _ModelConfig:
     dtype = "torch.bfloat16"  # _engine_dtype reads model_config.dtype => "bf16"
 
 
-class _LiveEngine:
+class _LiveEngine(RestartOnly):
     """Duck-typed vLLM engine with a restartable max_num_seqs lever."""
 
-    def __init__(self, max_num_seqs: int = 32):
-        self.model_config = _ModelConfig()
-        self.max_num_seqs = max_num_seqs
-        # Decode throughput scales with batch width, so raising max_num_seqs is a
-        # measurable win and is kept. Other structural knobs raise from restart
-        # and are rolled back.
-        self.gitm_throughput_fn = lambda e: float(e.max_num_seqs)
-        self.gitm_restart_fn = self._restart
+    traced = False
+    labelled = False
 
-    def _restart(self, _old_engine, knob_values):
-        if set(knob_values) != {"max_num_seqs"}:
-            raise AttributeError("unsupported fake-engine restart knob")
-        return _LiveEngine(max_num_seqs=int(knob_values["max_num_seqs"]))
+    def __init__(self, config=None):
+        self.config = dict(config or {})
+        self.model_config = _ModelConfig()
+        self.max_num_seqs = int(self.config.get("max_num_seqs", 32))
+
+    def reset_prefix_cache(self):
+        pass
+
+    def run(self, batch):
+        return RunResult(tokens=self.max_num_seqs, wall_s=1.0)
+
+
+class _LiveKind:
+    """Raising max_num_seqs is a measurable win and is kept. Every other knob
+    is refused at merge, so its candidate is rolled back."""
+
+    def merge(self, config, knobs):
+        if set(knobs) != {"max_num_seqs"}:
+            raise ValueError("unsupported fake-engine restart knob")
+        return {**config, **knobs}
+
+    def rejects(self, engine, knobs):
+        return None
+
+    def launch(self, config, *, traced=False, labels=True):
+        return _LiveEngine(config)
 
 
 def test_run_loop_live_engine_keeps_winning_knob_and_rolls_back_unswappable(
@@ -337,6 +355,8 @@ def test_run_loop_live_engine_keeps_winning_knob_and_rolls_back_unswappable(
     engine = _LiveEngine()
     cfg = LoopConfig(
         engine=engine,
+        kind=_LiveKind(),
+        batch=Batch(prompts=["p"], output_tokens=[1]),
         workload="vllm-decode",
         # Non-expiring budget: max_num_seqs_dynamic ranks low, and this test
         # asserts it is reached + kept. A short wall-clock budget would make

@@ -586,6 +586,7 @@ def build_planner_context(
     # shell variable arrives as "", which is not None — so every `is None` test
     # below would read it as an answer, skip detection, and leave the SKU to the
     # A100 default on a box NVML could have identified.
+    engine = getattr(engine, "llm", engine)
     env_sku = (os.environ.get("GITM_GPU_SKU") or "").strip() or None
     # Settle the count first, from what is already in hand. What gates a
     # collective lever is whether *this run* has collectives, not what the box

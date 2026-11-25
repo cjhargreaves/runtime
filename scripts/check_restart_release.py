@@ -63,7 +63,7 @@ def _alive(pid: int) -> bool:
 
 
 def _gone(engine, what: str) -> bool:
-    procs = sorted(getattr(engine, "gitm_worker_pids", None) or ())
+    procs = sorted(engine.worker_pids())
     alive = [pid for pid in procs if _alive(pid)]
     ok = bool(procs) and not alive
     print(f"[{'PASS' if ok else 'FAIL'}] {what}: {len(procs)} processes tracked, alive={alive}")
@@ -83,16 +83,22 @@ def main() -> int:
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        base = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode")).engine
+        runner = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
+        base, kind, batch = runner.engine, runner.kind, runner.batch
         built: list = []
 
+        def throughput(engine):
+            engine.reset_prefix_cache()
+            result = engine.run(batch)
+            return result.tokens / result.wall_s
+
         def restart(old, knob_values):  # keep a handle on every candidate
-            built.append(base.gitm_restart_fn(old, knob_values))
+            built.append(kind.launch(kind.merge(old.config, knob_values)))
             return built[-1]
 
         app = LiveEngineApplicator(
-            base, throughput_fn=base.gitm_throughput_fn, restart_fn=restart,
-            baseline_restart_fn=base.gitm_baseline_restart_fn, restart_mode=mode)
+            base, throughput_fn=throughput, restart_fn=restart,
+            baseline_restart_fn=lambda old: kind.launch(old.config), restart_mode=mode)
         _gpus(f"baseline built (mode={mode})")
 
         res = apply_intervention(_spec(128), app, min_keep_delta=KEEP)
@@ -104,8 +110,8 @@ def main() -> int:
         res = apply_intervention(_spec(64), app, min_keep_delta=ROLLBACK)
         results.append(res.rolled_back)
         results.append(_gone(built[-1], "rollback released the candidate"))
-        survivor_ok = app.engine.gitm_llm_kwargs.get("max_num_seqs") == 128
-        tps = base.gitm_throughput_fn(app.engine)
+        survivor_ok = app.engine.config.get("max_num_seqs") == 128
+        tps = throughput(app.engine)
         results.append(survivor_ok and tps > 0)
         print(f"[{'PASS' if results[-1] else 'FAIL'}] survivor is the kept config and "
               f"still decodes ({tps:,.0f} tok/s)")
