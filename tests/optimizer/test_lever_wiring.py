@@ -80,10 +80,23 @@ def test_every_vllm_lever_is_picked_up():
     assert _unwired(load_library(workload="vllm-decode")) == _KNOWN_GAPS
 
 
+def _odd_workloads(specs) -> dict[str, list[str]]:
+    return {s.name: s.applicability.workloads for s in specs
+            if not s.applicability.workloads
+            or not set(s.applicability.workloads) <= _WORKLOADS}
+
+
 def test_every_lever_names_a_workload_some_loop_loads():
-    odd = {s.name: s.applicability.workloads for s in load_library()
-           if not set(s.applicability.workloads) <= _WORKLOADS}
-    assert odd == {}
+    assert _odd_workloads(load_library()) == {}
+
+
+def test_a_lever_with_no_workload_fails_the_check(tmp_path):
+    raw = yaml.safe_load(_library_path().read_text())
+    lever = next(e for e in raw["interventions"] if e["name"] == "async_scheduling")
+    lever["applicability"]["workloads"] = []
+    p = tmp_path / "library.yaml"
+    p.write_text(yaml.safe_dump(raw))
+    assert _odd_workloads(load_library(p)) == {"async_scheduling": []}
 
 
 def test_a_lever_no_team_gpu_passes_fails_the_check(tmp_path):
