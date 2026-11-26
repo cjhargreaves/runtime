@@ -23,11 +23,17 @@ same ``seq`` and the values now in force. A request is applied whole or not at
 all. ``seq`` is the writer's ``time.time_ns()``; a request older than the engine
 is left over from an earlier run and ignored. A request read after ``expires``
 (also ``time.time_ns()``, optional) is not applied either: the writer has
-stopped waiting for it.
+stopped waiting for it. A request may carry ``fallback``, the levers the writer
+last had confirmed. A core that refuses the request, or reads it expired, goes
+to those instead.
 
 The file is read before each scheduler step, and vLLM only steps while it has
 requests. An idle engine sees a request when the next one arrives, which is why
 :func:`request_levers` gives up at ``expires`` and supersedes the file.
+
+The writer and the engine are assumed to be on one host, with the file on a
+local disk: ``seq`` and ``expires`` compare wall clocks, and writers take turns
+through a file lock.
 """
 
 from __future__ import annotations
@@ -167,6 +173,9 @@ class LiveLevers:
         if expires is not None and (isinstance(expires, bool)
                                     or not isinstance(expires, int)):
             raise ValueError('"expires" must be an int (time_ns)')
+        fallback = request.get("fallback")
+        if fallback is not None and not isinstance(fallback, dict):
+            raise ValueError('"fallback" must be an object')
         if seq == self._seq:
             return
         if seq < self._started_ns:
@@ -175,12 +184,13 @@ class LiveLevers:
         if expires is not None and time.time_ns() > expires:
             # The writer gave up and has superseded the file, or is about to.
             self.log.info("gitm live levers: seq %s expired before this step, ignored", seq)
-            self._answer(seq, error="expired")
+            self._answer(seq, error="expired", refused=self._fall_back(seq, fallback))
             return
         asked = request["levers"]
-        refused = {k: r for k, v in asked.items() if (r := self._refusal(k, v, asked))}
+        refused = self._refused(asked)
         if refused:
             self.log.warning("gitm live levers: seq %s refused: %s", seq, refused)
+            refused.update(self._fall_back(seq, fallback))
             self._answer(seq, error="refused", refused=refused)
             return
         start = time.monotonic()
@@ -190,6 +200,28 @@ class LiveLevers:
         self.log.info("gitm live levers: seq %s applied %s in %.3f ms, no restart",
                       seq, self.current(), took_ms)
         self._answer(seq)
+
+    def _refused(self, levers: Mapping[str, Any], prefix: str = "") -> dict[str, str]:
+        # A launch value is always safe to go to, even for a lever this engine
+        # can't change live, so a caller can pass a core's whole answer.
+        return {f"{prefix}{k}": r for k, v in levers.items()
+                if not (type(v) is int and v == self.launch.get(k))
+                and (r := self._refusal(k, v, levers))}
+
+    def _fall_back(self, seq: int, fallback: Mapping[str, Any] | None) -> dict[str, str]:
+        """Go to the writer's fallback; returns what was wrong with it, if anything."""
+        # This core may still hold a request the writer gave up on, if the file
+        # that superseded it was overwritten before this core read it.
+        if fallback is None:
+            return {}
+        refused = self._refused(fallback, "fallback.")
+        if refused:
+            self.log.warning("gitm live levers: seq %s fallback refused: %s", seq, refused)
+            return refused
+        self._set({**self.launch, **fallback})
+        self.log.info("gitm live levers: seq %s not applied, on fallback %s",
+                      seq, self.current())
+        return {}
 
     def _answer(self, seq: Any, *, error: str | None = None,
                 refused: Mapping[str, str] | None = None) -> None:
@@ -234,8 +266,12 @@ def request_levers(path: str | Path, levers: Mapping[str, int], *, dp_size: int 
     not be running, or be idle. The request expires at ``timeout_s``, so no
     core applies it later, and the file is rewritten with ``fallback`` (default
     ``{}``, the launch values) to bring back any core that did apply it. Pass
-    the last acknowledged levers as ``fallback`` to keep them. Requests on
-    the same file wait their turn.
+    the last acknowledged levers as ``fallback`` to keep them: the request then
+    carries them too, and a core that refuses it or reads it expired goes to
+    them, so a core left on an earlier timed-out request cannot stay there.
+    ``fallback`` must be what every core last confirmed, nothing else. Without
+    it a refused request changes nothing, on any core.
+    Requests on the same file wait their turn.
     """
     if dp_size < 1:
         raise ValueError(f"dp_size must be at least 1, got {dp_size}")
@@ -250,7 +286,10 @@ def _request(path: Path, levers: Mapping[str, int], dp_size: int, timeout_s: flo
     acks = [ack_path(path, r) for r in range(dp_size)]
     seq = time.time_ns()
     expires = seq + int(timeout_s * 1e9)
-    _write_json(path, {"seq": seq, "expires": expires, "levers": dict(levers)})
+    request: dict[str, Any] = {"seq": seq, "expires": expires, "levers": dict(levers)}
+    if fallback is not None:
+        request["fallback"] = dict(fallback)
+    _write_json(path, request)
     deadline = expires + int(ACK_GRACE_S * 1e9)
     answers: dict[int, dict[str, Any]] = {}
     expired = False

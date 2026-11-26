@@ -263,6 +263,112 @@ def test_an_answer_just_past_the_expiry_still_counts(tmp_path):
     assert got[0]["applied"]["max_num_seqs"] == 64
 
 
+def test_a_refused_request_brings_a_core_back_to_the_fallback(tmp_path):
+    # ENG-203: this core applied a request that timed out, and the file that
+    # superseded it was overwritten by the next request before it was read.
+    s, path = _scheduler(), tmp_path / "levers.json"
+    live = LiveLevers(s, path)
+    _ask(path, 1, {"max_num_seqs": 64})
+    live.poll()
+    _write_json(path, {"seq": SEQ0 + 2, "levers": {"max_num_seqs": 999},
+                       "fallback": {"max_num_seqs": 128}})
+    live.poll()
+    assert s.max_num_active_reqs == 128
+    assert _answer(path)["error"] == "refused"
+    assert _answer(path)["applied"]["max_num_seqs"] == 128
+
+
+def test_an_expired_request_brings_a_core_back_to_the_fallback(tmp_path):
+    s, path = _scheduler(), tmp_path / "levers.json"
+    live = LiveLevers(s, path)
+    _ask(path, 1, {"max_num_seqs": 64})
+    live.poll()
+    _write_json(path, {"seq": SEQ0 + 2, "expires": time.time_ns() - 1,
+                       "levers": {"max_num_seqs": 32}, "fallback": {}})
+    live.poll()
+    assert s.max_num_active_reqs == 256
+    assert _answer(path)["error"] == "expired"
+
+
+def test_a_refused_request_with_no_fallback_changes_nothing(tmp_path):
+    s, path = _scheduler(), tmp_path / "levers.json"
+    live = LiveLevers(s, path)
+    _ask(path, 1, {"max_num_seqs": 64})
+    live.poll()
+    _ask(path, 2, {"max_num_seqs": 999})
+    live.poll()
+    assert s.max_num_active_reqs == 64
+
+
+def test_a_bad_fallback_is_not_applied(tmp_path):
+    s, path = _scheduler(), tmp_path / "levers.json"
+    live = LiveLevers(s, path)
+    _ask(path, 1, {"max_num_seqs": 64})
+    live.poll()
+    _write_json(path, {"seq": SEQ0 + 2, "levers": {"max_num_seqs": 999},
+                       "fallback": {"max_num_seqs": 128, "max_num_batched_tokens": 0}})
+    live.poll()
+    assert s.max_num_active_reqs == 64
+    assert s.max_num_scheduled_tokens == 8192
+    assert _answer(path)["refused"]["fallback.max_num_batched_tokens"]
+
+
+def test_a_fallback_may_repeat_launch_values_of_a_fixed_lever(tmp_path):
+    s, path = _scheduler(chunked=False), tmp_path / "levers.json"
+    live = LiveLevers(s, path)
+    _ask(path, 1, {"max_num_seqs": 64})
+    live.poll()
+    confirmed = _answer(path)["applied"]  # includes the launch token values
+    _write_json(path, {"seq": SEQ0 + 2, "levers": {"max_num_seqs": 999},
+                       "fallback": {**confirmed, "max_num_seqs": 96}})
+    live.poll()
+    assert s.max_num_active_reqs == 96
+    assert not any(k.startswith("fallback.") for k in _answer(path)["refused"])
+
+
+def test_the_write_after_a_timeout_may_repeat_launch_values_too(tmp_path):
+    # After a timeout the fallback is written as plain "levers". A core without
+    # chunked prefill that applied the timed-out request must still come back.
+    s, path = _scheduler(chunked=False), tmp_path / "levers.json"
+    live = LiveLevers(s, path)
+    _ask(path, 1, {"max_num_seqs": 64})
+    live.poll()
+    confirmed = _answer(path)["applied"]  # the whole answer, launch 8192 and 0 included
+    _ask(path, 2, {"max_num_seqs": 8})
+    live.poll()
+    _ask(path, 3, confirmed)
+    live.poll()
+    assert s.max_num_active_reqs == 64 and _answer(path)["error"] is None
+
+
+def test_a_fallback_launch_value_must_still_be_an_int(tmp_path):
+    s, path = _scheduler(), tmp_path / "levers.json"
+    live = LiveLevers(s, path)
+    _write_json(path, {"seq": SEQ0 + 1, "levers": {"max_num_seqs": 999},
+                       "fallback": {"max_num_batched_tokens": 8192.0}})
+    live.poll()
+    assert type(s.max_num_scheduled_tokens) is int
+    assert _answer(path)["refused"]["fallback.max_num_batched_tokens"]
+
+
+def test_request_levers_sends_its_fallback_with_the_request(tmp_path):
+    s, path = _scheduler(), tmp_path / "levers.json"
+    live = LiveLevers(s, path)
+    _write_json(path, {"seq": time.time_ns(), "levers": {"max_num_seqs": 64}})
+    live.poll()  # left on 64 by a request the writer gave up on
+    stop = threading.Event()
+    t = threading.Thread(target=lambda: [live.poll() for _ in iter(stop.is_set, True)])
+    t.start()
+    try:
+        with pytest.raises(ValueError, match="refused"):
+            request_levers(path, {"max_num_seqs": 999}, timeout_s=5,
+                           fallback={"max_num_seqs": 128})
+    finally:
+        stop.set()
+        t.join()
+    assert s.max_num_active_reqs == 128
+
+
 @pytest.mark.parametrize("dp_size", [0, -1])
 def test_request_levers_refuses_no_ranks(tmp_path, dp_size):
     path = tmp_path / "levers.json"
