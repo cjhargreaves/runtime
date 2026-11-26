@@ -29,9 +29,11 @@ def test_requires_collective_and_interconnect():
     assert not ok and "interconnect" in reason
 
 
-def test_library_is_vllm_decode_only():
+def test_library_is_vllm_decode_with_three_levers_sglang_shares():
     specs = load_library()
     assert len(specs) == 23
-    assert all(s.applicability.workloads == ["vllm-decode"] for s in specs)
+    assert all("vllm-decode" in s.applicability.workloads for s in specs)
     assert {s.name for s in load_library(workload="vllm-decode")} == {s.name for s in specs}
+    assert {s.knob for s in load_library(workload="sglang-decode")} == {
+        "max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization"}
     assert load_library(workload="kitti") == []

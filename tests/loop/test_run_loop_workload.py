@@ -298,10 +298,10 @@ def test_cli_run_returns_nonzero_on_no_data(tmp_path: Path, capsys):
     assert rc == 3
 
 
-def test_registry_resolves_vllm_decode_only():
+def test_registry_resolves_the_two_decode_workloads():
     from gitm.workloads import get_factory, registered
 
-    assert registered() == ["vllm-decode"]
+    assert registered() == ["sglang-decode", "vllm-decode"]
     assert get_factory("vllm-decode") is not None
     assert get_factory("not-a-workload") is None
 

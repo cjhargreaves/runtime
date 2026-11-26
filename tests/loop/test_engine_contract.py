@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from gitm.engines.contract import check_kind
+from gitm.engines.contract import SCHEDULER_METRICS, check_kind
 from gitm.engines.interface import Batch, Knob, RunResult, SleepableEngine
 from gitm.tracer.vllm_stats import SchedulerSample
 
@@ -72,7 +72,8 @@ class FakeEngine:
 @dataclass
 class FakeKind:
     name: str = "fake"
-    metric_keys: Mapping[str, str] = field(default_factory=dict)
+    metric_keys: Mapping[str, str] = field(
+        default_factory=lambda: {name: f"fake:{name}" for name in SCHEDULER_METRICS})
     engine: type = FakeEngine
     launched: list = field(default_factory=list)
 
@@ -101,7 +102,7 @@ class FakeKind:
 def test_a_conforming_engine_passes_every_check():
     kind = FakeKind()
     passed = check_kind(kind, BATCH, "max_num_seqs", 128)
-    assert len(passed) == 26
+    assert len(passed) == 27
     assert [engine.stopped for engine in kind.launched] == [2, 1]
     assert kind.launched[1].config == {"max_num_seqs": 128}
 
@@ -113,7 +114,7 @@ class WrappedConfig(FakeEngine):
 
 def test_a_config_with_its_shapes_under_text_config_passes():
     passed = check_kind(FakeKind(engine=WrappedConfig), BATCH, "max_num_seqs", 128)
-    assert len(passed) == 26
+    assert len(passed) == 27
 
 
 class NoVocabSize(FakeEngine):
@@ -124,6 +125,13 @@ class NoVocabSize(FakeEngine):
 def test_a_config_with_no_vocab_size_anywhere_fails():
     with pytest.raises(AssertionError, match="model_config has vocab_size"):
         check_kind(FakeKind(engine=NoVocabSize), BATCH, "max_num_seqs", 128)
+
+
+def test_a_kind_with_its_own_metric_labels_fails_before_launch():
+    kind = FakeKind(metric_keys={"num_running": "fake:running", "kv_cache_usage": "fake:kv"})
+    with pytest.raises(AssertionError, match="metric_keys names every scheduler metric"):
+        check_kind(kind, BATCH, "max_num_seqs", 128)
+    assert kind.launched == []
 
 
 class DropsTokens(FakeEngine):
@@ -258,7 +266,7 @@ def loop_imports(path: Path, packages: tuple[str, ...]) -> list[str]:
                   if any(module == package or module.startswith(f"{package}.") for package in packages))
 
 
-@pytest.mark.parametrize("module", ["interface.py", "contract.py"])
+@pytest.mark.parametrize("module", ["interface.py", "contract.py", "sglang.py"])
 def test_the_interface_imports_nothing_from_the_loop(module):
     assert loop_imports(ENGINES / module, LOOP_PACKAGES) == []
 

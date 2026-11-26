@@ -26,7 +26,7 @@ _KNOWN_GAPS = {
 }
 
 #: Every workload a lever may name. A typo here means no loop ever loads it.
-_WORKLOADS = {"vllm-decode"}
+_WORKLOADS = {"vllm-decode", "sglang-decode"}
 
 _GPUS = ("NVIDIA H200", "NVIDIA B200", "AMD Instinct MI300X", "AMD Instinct MI355X")
 #: What the engine can report as the run dtype. fp8 is never one of them.

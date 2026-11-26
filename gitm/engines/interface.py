@@ -21,6 +21,14 @@ class EngineLost(EngineError):
     pass
 
 
+class EngineTimeout(EngineLost):
+    """An engine call ran past its deadline and the engine's processes were killed.
+
+    The engine it was raised for is gone: a candidate that timed out is a failed
+    candidate, and a baseline that timed out leaves nothing to measure against.
+    """
+
+
 @dataclass(frozen=True)
 class Knob:
     name: str

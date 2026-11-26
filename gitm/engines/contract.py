@@ -9,6 +9,8 @@ from gitm.engines.interface import Batch, EngineKind, RunResult
 from gitm.tracer.vllm_stats import SchedulerSample
 
 MISSING_KNOB = "gitm_contract_no_such_knob"
+#: SchedulerSample fields read from an engine's metrics. metric_keys names each one.
+SCHEDULER_METRICS = ("num_running", "num_waiting", "preemptions_cumulative", "gpu_cache_usage")
 
 
 def check_kind(kind: EngineKind, batch: Batch, knob: str, value: Any) -> list[str]:
@@ -27,6 +29,8 @@ def check_kind(kind: EngineKind, batch: Batch, knob: str, value: Any) -> list[st
             return
         raise AssertionError(f"{kind.name}: {name}: did not raise {error.__name__}")
 
+    missing = sorted(set(SCHEDULER_METRICS) - set(kind.metric_keys))
+    ok("metric_keys names every scheduler metric", not missing, missing)
     base = kind.base_config()
     ok("base_config is a mapping", isinstance(base, Mapping), type(base))
     ok("the test knob exists", kind.knob(knob) is not None, knob)

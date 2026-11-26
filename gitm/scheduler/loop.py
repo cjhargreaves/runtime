@@ -2577,7 +2577,8 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
         provenance=provenance,
         qualification_diagnostic=qual.diagnostic,
         summary=(
-            f"vLLM decode on {pctx.sku or 'unknown SKU'}: {len(claims)} candidate(s) "
+            f"{'SGLang' if getattr(kind, 'name', None) == 'sglang' else 'vLLM'} decode on "
+            f"{pctx.sku or 'unknown SKU'}: {len(claims)} candidate(s) "
             f"evaluated, {len(rolled_back)} rolled back. {sched_note}"
             if sched_note
             else None

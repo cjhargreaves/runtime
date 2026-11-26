@@ -83,7 +83,7 @@ def kind(monkeypatch, tmp_path):
 
 def test_the_adapter_passes_the_engine_contract(kind):
     passed = check_kind(kind, BATCH, "max_num_seqs", 128)
-    assert len(passed) == 26
+    assert len(passed) == 27
 
 
 def test_base_config_is_what_the_workload_was_asked_for(kind):

@@ -82,7 +82,7 @@ class EngineKind(Protocol):
 | `EngineKind.merge` | A config with catalogue knob values applied. Raises `ValueError` for a knob the engine lacks. Does not change its input |
 | `EngineKind.rejects` | Why these knob values cannot go on this engine, or `None`. Asked before anything is stopped or launched |
 | `EngineKind.metric_keys` | The engine's name for each metric the loop reads |
-| `EngineKind.launch` | Start an engine with a config and get back an `OwnedEngine`. Raises `LaunchError` when the config does not start, with nothing left running |
+| `EngineKind.launch` | Start an engine with a config and get back an `OwnedEngine`. Raises `LaunchError` when the config does not start, or is not ready within `GITM_BUILD_TIMEOUT_S` (3600 s, 0 turns it off), with nothing left running |
 | `Engine.config` | The config that was asked for at launch, unchanged. Still readable after `stop`. `kind.launch(engine.config)` builds the same engine again |
 | `Engine.knob_value` | The value the running engine resolved for a knob, defaults included. Raises `KeyError` when it cannot say, never returns a guess |
 | `Engine.model_config` | The model's `config.json`. A multimodal checkpoint keeps its shapes under `text_config`, and the loop reads them there. An engine without a `config.json` returns the keys the loop reads, `vocab_size` at least |
@@ -91,7 +91,7 @@ class EngineKind(Protocol):
 | `Engine.set_live` | Change knobs on the running server. An empty mapping reverts them. Raises `ValueError` for a knob that needs a restart |
 | `OwnedEngine.traced` | The kernel tracer is attached to this engine |
 | `OwnedEngine.labelled` | The trace also names the layer each kernel ran in. The loop asks for `labels=False` after a labelled run fails |
-| `OwnedEngine.run` | Send every prompt at once and wait for all of them. `tokens` is output tokens, `wall_s` covers the generation only. Raises if any request fails |
+| `OwnedEngine.run` | Send every prompt at once and wait for all of them. `tokens` is output tokens, `wall_s` covers the generation only. Raises if any request fails. Raises `EngineTimeout` when the decode runs past `GITM_DECODE_TIMEOUT_S` (1800 s, 0 turns it off), and the engine is stopped by then |
 | `OwnedEngine.reset_prefix_cache` | After it, the next `run` reuses nothing from earlier runs |
 | `OwnedEngine.stop` | Shut the engine down and free its GPUs. Never raises, safe to call twice |
 | `SleepableEngine` | Optional. An engine that can give up its GPU memory and take it back without a rebuild. `sleep` raises when this engine cannot sleep |
@@ -115,7 +115,7 @@ A workload that builds an engine hands the loop three things on its runner: `eng
 ## Adding an engine
 
 1. Write `gitm/engines/<name>.py` with a kind and an engine that have the members above.
-2. Run `gitm.engines.contract.check_kind(kind, batch, knob, value)` on it. It launches the engine twice and checks each promise in the table. `tests/loop/test_engine_contract.py` shows it on a fake engine, `tests/loop/test_vllm_engine.py` on vLLM.
+2. Run `gitm.engines.contract.check_kind(kind, batch, knob, value)` on it. It launches the engine twice and checks each promise in the table. `tests/loop/test_engine_contract.py` shows it on a fake engine, `tests/loop/test_vllm_engine.py` on vLLM, `tests/loop/test_sglang_engine.py` on SGLang.
 3. Run the same check on a GPU node against the real engine.
 
 ## Which loop takes which type

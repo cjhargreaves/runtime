@@ -1,0 +1,552 @@
+"""SGLang engine layer, with no GPU and no server."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from gitm.engines import sglang
+from gitm.engines.contract import check_kind
+from gitm.engines.interface import Batch, Knob, LaunchError
+from gitm.engines.sglang import SGLangEngine, SGLangKind, request_records, sample_from_metrics
+
+UNDER_LOAD = """\
+sglang:num_retracted_reqs{engine_type="unified",model_name="moonshotai/Kimi-K2.6",moe_ep_rank="0",pid="3343609",pp_rank="0",tp_rank="0"} 0.0
+sglang:num_running_reqs{engine_type="unified",model_name="moonshotai/Kimi-K2.6",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 2.0
+sglang:num_queue_reqs{engine_type="unified",model_name="moonshotai/Kimi-K2.6",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 356.0
+sglang:token_usage{engine_type="unified",model_name="moonshotai/Kimi-K2.6",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.06
+"""
+
+
+def test_knob_maps_catalogue_levers():
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6")
+    assert kind.knob("max_num_seqs") == Knob(name="max_num_seqs", default=None)
+    assert kind.knob("max_num_batched_tokens") is not None
+    assert kind.knob("gpu_memory_utilization") is not None
+    assert kind.knob("block_size") is None
+
+
+def test_launch_argv_maps_flags():
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", tp=8)
+    argv = kind.launch_argv({"max_num_seqs": 128}, port=30000)
+    assert argv[:3] == [sys.executable, "-m", "sglang.launch_server"]
+    assert argv[argv.index("--tp") + 1] == "8"
+    assert argv[argv.index("--max-running-requests") + 1] == "128"
+    assert "--enable-metrics" in argv
+    assert "--trust-remote-code" not in argv
+
+
+def test_remote_code_runs_only_when_asked():
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", trust_remote_code=True)
+    assert "--trust-remote-code" in kind.launch_argv({}, port=30000)
+
+
+def test_chunk_size_pins_memory_fraction():
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", tp=8, mem_fraction_static=0.806)
+    argv = kind.launch_argv({"max_num_batched_tokens": 32768}, port=30000)
+    assert argv[argv.index("--chunked-prefill-size") + 1] == "32768"
+    assert argv[argv.index("--mem-fraction-static") + 1] == "0.806"
+
+
+def test_chunk_size_without_pinned_memory_is_refused():
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6")
+    with pytest.raises(ValueError, match="mem_fraction_static"):
+        kind.launch_argv({"max_num_batched_tokens": 32768}, port=30000)
+
+
+def test_unknown_lever_is_refused():
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6")
+    with pytest.raises(ValueError, match="block_size"):
+        kind.launch_argv({"block_size": 16}, port=30000)
+
+
+AFTER_RETRACTIONS = UNDER_LOAD + "".join(
+    f'sglang:num_retracted_requests_total{{engine_type="unified",model_name="moonshotai/Kimi-K2.6",'
+    f'moe_ep_rank="0",pp_rank="0",tp_rank="{rank}"}} 127.0\n'
+    for rank in (4, 6, 2, 5, 7, 3, 0, 1)
+)
+
+
+def test_retractions_count_once_not_per_tp_rank():
+    assert sample_from_metrics(AFTER_RETRACTIONS, t_ns=1).preemptions_cumulative == 127
+
+
+def test_sample_from_metrics():
+    sample = sample_from_metrics(UNDER_LOAD, t_ns=1)
+    assert sample.num_running == 2
+    assert sample.num_waiting == 356
+    assert sample.gpu_cache_usage == 0.06
+
+
+def test_no_retraction_yet_reads_zero_preemptions():
+    assert sample_from_metrics(UNDER_LOAD, t_ns=1).preemptions_cumulative == 0
+
+
+def test_no_retraction_metrics_at_all_reads_none():
+    lines = [line for line in UNDER_LOAD.splitlines() if "retracted" not in line]
+    assert sample_from_metrics("\n".join(lines), t_ns=1).preemptions_cumulative is None
+
+
+#: SGLang 0.5.23's /metrics page, cut to one series of each family the adapter publishes. Names,
+#: types and help text as python/sglang/srt/observability/metrics_collector.py declares them.
+METRICS_PAGE = """\
+# HELP sglang:num_running_reqs The number of running requests.
+# TYPE sglang:num_running_reqs gauge
+sglang:num_running_reqs{model_name="moonshotai/Kimi-K2.6",tp_rank="0"} 2.0
+# HELP sglang:num_queue_reqs The number of requests in the waiting queue.
+# TYPE sglang:num_queue_reqs gauge
+sglang:num_queue_reqs{model_name="moonshotai/Kimi-K2.6",tp_rank="0"} 356.0
+# HELP sglang:token_usage The token usage.
+# TYPE sglang:token_usage gauge
+sglang:token_usage{model_name="moonshotai/Kimi-K2.6",tp_rank="0"} 0.06
+# HELP sglang:num_retracted_reqs The number of retracted requests.
+# TYPE sglang:num_retracted_reqs gauge
+sglang:num_retracted_reqs{model_name="moonshotai/Kimi-K2.6",tp_rank="0"} 0.0
+# HELP sglang:num_retracted_requests_total Total number of retracted requests.
+# TYPE sglang:num_retracted_requests_total counter
+sglang:num_retracted_requests_total{model_name="moonshotai/Kimi-K2.6",tp_rank="0"} 127.0
+# HELP sglang:time_to_first_token_seconds Histogram of time to first token in seconds.
+# TYPE sglang:time_to_first_token_seconds histogram
+sglang:time_to_first_token_seconds_sum{is_streaming="false",model_name="moonshotai/Kimi-K2.6"} 41.5
+sglang:time_to_first_token_seconds_count{is_streaming="false",model_name="moonshotai/Kimi-K2.6"} 356.0
+# HELP sglang:request_time_per_output_token_seconds Per-request TPOT in seconds: (finished_time - first_token_time) / (completion_tokens - 1).
+# TYPE sglang:request_time_per_output_token_seconds histogram
+sglang:request_time_per_output_token_seconds_sum{is_streaming="false",model_name="moonshotai/Kimi-K2.6"} 7.1
+sglang:request_time_per_output_token_seconds_count{is_streaming="false",model_name="moonshotai/Kimi-K2.6"} 354.0
+"""
+
+
+def test_metric_keys_name_what_the_server_reports():
+    families = {line.split()[2] for line in METRICS_PAGE.splitlines() if line.startswith("# TYPE ")}
+    published = SGLangKind(model="moonshotai/Kimi-K2.6").metric_keys.values()
+    assert sorted(set(published) - families) == []
+
+
+def test_every_lever_is_restart_only():
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
+    assert engine.live_range("max_num_seqs") is None
+    assert engine.set_live({}) == {}
+    with pytest.raises(ValueError):
+        engine.set_live({"max_num_seqs": 64})
+
+
+def test_pinned_memory_applies_with_no_levers():
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", mem_fraction_static=0.806)
+    argv = kind.launch_argv({}, port=30000)
+    assert argv[argv.index("--mem-fraction-static") + 1] == "0.806"
+
+
+def test_explicit_memory_lever_beats_the_pin():
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", mem_fraction_static=0.806)
+    argv = kind.launch_argv({"gpu_memory_utilization": 0.6}, port=30000)
+    assert argv[argv.index("--mem-fraction-static") + 1] == "0.6"
+    assert argv.count("--mem-fraction-static") == 1
+
+
+def test_revision_is_passed_to_the_server():
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", revision="a" * 40)
+    argv = kind.launch_argv({}, port=30000)
+    assert argv[argv.index("--revision") + 1] == "a" * 40
+
+
+def test_model_config_reads_the_launched_revision(tmp_path, monkeypatch):
+    repo = tmp_path / "models--org--Model"
+    pinned, newer = "a" * 40, "b" * 40
+    for revision, layers in ((pinned, 61), (newer, 99)):
+        (repo / "snapshots" / revision).mkdir(parents=True)
+        (repo / "snapshots" / revision / "config.json").write_text(f'{{"num_hidden_layers": {layers}}}')
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: {"model_path": "org/Model"})
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={}, revision=pinned)
+    assert engine.model_config()["num_hidden_layers"] == 61
+
+
+def test_failed_version_read_stops_the_server(tmp_path, monkeypatch):
+    stopped = []
+
+    def no_version(url, timeout=15.0):
+        raise OSError("server info timed out")
+
+    monkeypatch.setattr(sglang.subprocess, "Popen", lambda *args, **kwargs: "process")
+    monkeypatch.setattr(sglang, "wait_healthy", lambda *args: None)
+    monkeypatch.setattr(sglang, "_get_json", no_version)
+    monkeypatch.setattr(sglang, "stop_server", stopped.append)
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", log_dir=tmp_path)
+    with pytest.raises(LaunchError, match="server info timed out"):
+        kind.launch({})
+    assert stopped == ["process"]
+
+
+def test_a_config_that_cannot_launch_is_a_launch_error(tmp_path):
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", log_dir=tmp_path)
+    with pytest.raises(LaunchError, match="block_size"):
+        kind.launch({"block_size": 16})
+
+
+def test_rejects_says_why_before_anything_launches():
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={"max_num_seqs": 64})
+    unpinned = SGLangKind(model="moonshotai/Kimi-K2.6")
+    pinned = SGLangKind(model="moonshotai/Kimi-K2.6", mem_fraction_static=0.806)
+    assert "mem_fraction_static" in unpinned.rejects(engine, {"max_num_batched_tokens": 32768})
+    assert pinned.rejects(engine, {"max_num_batched_tokens": 32768}) is None
+    assert unpinned.rejects(engine, {"max_num_batched_tokens": 32768, "gpu_memory_utilization": 0.7}) is None
+    assert "block_size" in pinned.rejects(engine, {"block_size": 16})
+
+
+def test_knob_value_reads_what_the_server_resolved(monkeypatch):
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: {"max_running_requests": 128,
+                                                                         "mem_fraction_static": 0.806})
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
+    assert engine.knob_value("max_num_seqs") == 128
+    assert engine.knob_value("gpu_memory_utilization") == 0.806
+    with pytest.raises(KeyError):
+        engine.knob_value("block_size")
+    with pytest.raises(KeyError):
+        engine.knob_value("max_num_batched_tokens")
+
+
+def test_knob_value_refuses_a_lever_the_server_left_unset(monkeypatch):
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: {"max_running_requests": None})
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
+    with pytest.raises(KeyError):
+        engine.knob_value("max_num_seqs")
+
+
+def test_run_sends_each_request_its_own_length(monkeypatch):
+    sent = {}
+
+    def generate(url, body=None, timeout=1800.0):
+        sent.update(url=url, body=body)
+        return b'[{"meta_info": {"completion_tokens": 8}}, {"meta_info": {"completion_tokens": 4}}]'
+
+    monkeypatch.setattr(sglang, "_post", generate)
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
+    result = engine.run(Batch(prompts=[[1, 2, 3], [4, 5]], output_tokens=[8, 4], ignore_eos=True))
+    assert sent["url"] == "http://127.0.0.1:30000/generate"
+    assert sent["body"]["input_ids"] == [[1, 2, 3], [4, 5]]
+    assert "text" not in sent["body"]
+    assert [params["max_new_tokens"] for params in sent["body"]["sampling_params"]] == [8, 4]
+    assert all(params["ignore_eos"] is True for params in sent["body"]["sampling_params"])
+    assert result.tokens == 12
+    assert result.requests == []
+
+
+def test_run_sends_text_prompts_as_text(monkeypatch):
+    sent = {}
+
+    def generate(url, body=None, timeout=1800.0):
+        sent.update(body=body)
+        return b'[{"meta_info": {"completion_tokens": 3}}]'
+
+    monkeypatch.setattr(sglang, "_post", generate)
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
+    engine.run(Batch(prompts=["hello"], output_tokens=[3]))
+    assert sent["body"]["text"] == ["hello"]
+    assert sent["body"]["sampling_params"][0]["ignore_eos"] is False
+
+
+def test_run_waits_no_longer_than_the_decode_timeout(monkeypatch):
+    sent = {}
+
+    def generate(url, body=None, *, timeout):
+        sent.update(timeout=timeout)
+        return b'[{"meta_info": {"completion_tokens": 3}}]'
+
+    monkeypatch.setattr(sglang, "_post", generate)
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={},
+                          decode_timeout_s=60.0)
+    engine.run(Batch(prompts=["hello"], output_tokens=[3]))
+    assert sent["timeout"] == 60.0
+
+
+def test_request_records_come_from_the_server_timing():
+    records = request_records([{"completion_tokens": 8, "request_received_ts": 100.0,
+                                "first_token_latency": 0.25, "e2e_latency": 2.0}])
+    assert records[0].arrival_wall_s == 100.0
+    assert records[0].first_token_wall_s == 100.25
+    assert records[0].finished_wall_s == 102.0
+    assert records[0].n_output_tokens == 8
+
+
+def test_request_records_are_all_or_none():
+    timed = {"completion_tokens": 8, "request_received_ts": 100.0,
+             "first_token_latency": 0.25, "e2e_latency": 2.0}
+    assert request_records([timed, {"completion_tokens": 4}]) == []
+
+
+@dataclass
+class StandInKind(SGLangKind):
+    def launch_argv(self, config, port):
+        argv = super().launch_argv(config, port)
+        server = str(Path(__file__).parent / "fake_sglang_server.py")
+        return [sys.executable, server, *argv[3:]]
+
+
+def test_the_adapter_passes_the_engine_contract_over_http(tmp_path):
+    (tmp_path / "config.json").write_text('{"vocab_size": 151936}')
+    kind = StandInKind(model=str(tmp_path), mem_fraction_static=0.806, log_dir=tmp_path,
+                       ready_timeout_s=30.0)
+    batch = Batch(prompts=[[1, 2, 3], [4, 5]], output_tokens=[8, 4], ignore_eos=True)
+    passed = check_kind(kind, batch, "max_num_seqs", 128)
+    assert len(passed) == 27
+
+
+@pytest.mark.parametrize("extra", [["--revision", "b" * 40], [f"--revision={'b' * 40}"]])
+def test_revision_in_extra_args_is_refused(extra):
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", revision="a" * 40, extra_args=extra)
+    with pytest.raises(ValueError, match="revision"):
+        kind.launch_argv({}, port=30000)
+
+
+@pytest.mark.parametrize("extra", [["--mem-fraction-static", "0.7"], ["--max-running-requests=64"],
+                                   ["--chunked-prefill-size", "4096"]])
+def test_a_lever_flag_in_extra_args_is_refused(extra):
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", extra_args=extra)
+    with pytest.raises(ValueError, match="levers the loop sets"):
+        kind.launch_argv({}, port=30000)
+
+
+def test_stop_kills_workers_that_outlive_the_server_parent(tmp_path):
+    import signal
+    import subprocess
+
+    pid_file = tmp_path / "worker.pid"
+    parent = subprocess.Popen(
+        [sys.executable, "-c",
+         "import subprocess, sys, time\n"
+         "worker = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+         f"open({str(pid_file)!r}, 'w').write(str(worker.pid))\n"
+         "time.sleep(600)\n"],
+        start_new_session=True)
+    deadline = time.monotonic() + 20.0
+    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    worker = int(pid_file.read_text())
+    os.kill(parent.pid, signal.SIGKILL)
+    parent.wait(timeout=10)
+    os.kill(worker, 0)
+    engine = SGLangEngine(process=parent, base_url="http://127.0.0.1:1", config={})
+    engine.stop()
+    with pytest.raises(ProcessLookupError):
+        os.kill(worker, 0)
+    engine.stop()
+
+
+@pytest.fixture
+def spawned(tmp_path, monkeypatch):
+    from gitm.tracer import injection
+
+    seen = []
+
+    def spawn(argv, **kwargs):
+        seen.append((list(argv), os.environ.get(injection.ENV_LIB)))
+        return "process"
+
+    monkeypatch.setenv(injection.ENV_LIB, "/x/libgitm_inject.so")
+    monkeypatch.setenv(injection.ENV_OUT, str(tmp_path / "trace.jsonl"))
+    monkeypatch.setattr(sglang.subprocess, "Popen", spawn)
+    monkeypatch.setattr(sglang, "wait_healthy", lambda *args: None)
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: {"version": "0.5.23"})
+    return seen
+
+
+def test_a_traced_launch_keeps_the_tracer_and_turns_cuda_graphs_off(tmp_path, spawned):
+    engine = SGLangKind(model="Qwen/Qwen3-8B", log_dir=tmp_path).launch({}, traced=True)
+    argv, tracer = spawned[-1]
+    assert tracer == "/x/libgitm_inject.so"
+    assert "--disable-cuda-graph" in argv
+    assert engine.traced and not engine.labelled
+    assert engine.config == {}
+
+
+def test_an_untraced_launch_starts_the_server_without_the_tracer(tmp_path, spawned):
+    engine = SGLangKind(model="Qwen/Qwen3-8B", log_dir=tmp_path).launch({})
+    argv, tracer = spawned[-1]
+    assert tracer is None
+    assert "--disable-cuda-graph" not in argv
+    assert not engine.traced
+    assert os.environ["CUDA_INJECTION64_PATH"] == "/x/libgitm_inject.so"
+
+
+def test_a_traced_launch_with_no_tracer_loaded_is_untraced(tmp_path, spawned, monkeypatch):
+    monkeypatch.delenv("CUDA_INJECTION64_PATH")
+    engine = SGLangKind(model="Qwen/Qwen3-8B", log_dir=tmp_path).launch({}, traced=True)
+    assert not engine.traced
+    assert "--disable-cuda-graph" not in spawned[-1][0]
+
+
+def test_the_sglang_decode_workload_hands_the_loop_an_engine_a_kind_and_a_batch(tmp_path, monkeypatch):
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.workloads import get_factory
+
+    (tmp_path / "config.json").write_text('{"vocab_size": 151936}')
+    real_argv = SGLangKind.launch_argv
+
+    def stand_in_argv(kind, config, port):
+        server = str(Path(__file__).parent / "fake_sglang_server.py")
+        return [sys.executable, server, *real_argv(kind, config, port)[3:]]
+
+    monkeypatch.setattr(SGLangKind, "launch_argv", stand_in_argv)
+    monkeypatch.setenv("GITM_BUILD_TIMEOUT_S", "30")
+    monkeypatch.setenv("GITM_SGLANG_MODEL", str(tmp_path))
+    monkeypatch.setenv("GITM_SGLANG_PROMPTS", "4")
+    monkeypatch.setenv("GITM_SGLANG_MAX_TOKENS", "8")
+    monkeypatch.setenv("GITM_SGLANG_MEM_FRACTION", "0.806")
+    monkeypatch.setenv("GITM_SGLANG_LOG_DIR", str(tmp_path))
+    runner = get_factory("sglang-decode")(LoopConfig(workload="sglang-decode"))
+    try:
+        assert runner.kind.mem_fraction_static == 0.806
+        assert runner.batch.output_tokens == [8] * 4
+        assert runner()["generated_tokens"] == 32
+        assert runner.kind.rejects(runner.engine, {"block_size": 16})
+    finally:
+        runner.engine.stop()
+
+
+def test_the_sglang_decode_workload_reads_remote_code_and_the_timeouts(monkeypatch):
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.workloads import get_factory
+
+    monkeypatch.setattr(SGLangKind, "launch", lambda kind, config, **flags: None)
+    monkeypatch.setenv("GITM_SGLANG_MODEL", "Qwen/Qwen3-8B")
+    monkeypatch.setenv("GITM_SGLANG_TRUST_REMOTE_CODE", "1")
+    monkeypatch.setenv("GITM_BUILD_TIMEOUT_S", "0")
+    monkeypatch.setenv("GITM_DECODE_TIMEOUT_S", "60")
+    kind = get_factory("sglang-decode")(LoopConfig(workload="sglang-decode")).kind
+    assert kind.trust_remote_code
+    assert kind.ready_timeout_s == float("inf")
+    assert kind.decode_timeout_s == 60.0
+
+
+def test_the_sglang_decode_workload_needs_a_model(monkeypatch):
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.workloads import get_factory
+
+    monkeypatch.delenv("GITM_SGLANG_MODEL", raising=False)
+    with pytest.raises(RuntimeError, match="GITM_SGLANG_MODEL"):
+        get_factory("sglang-decode")(LoopConfig(workload="sglang-decode"))
+
+
+def test_a_decode_past_its_deadline_stops_the_server_and_says_the_engine_is_gone(monkeypatch):
+    import socket
+
+    from gitm.engines.interface import EngineLost, EngineTimeout
+
+    stopped = []
+    monkeypatch.setattr(sglang, "stop_server", stopped.append)
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        engine = SGLangEngine(process="process", base_url=f"http://127.0.0.1:{silent.getsockname()[1]}",
+                              config={}, decode_timeout_s=0.3)
+        started = time.monotonic()
+        with pytest.raises(EngineTimeout, match="decode ran past 0.3s") as raised:
+            engine.run(Batch(prompts=["hello"], output_tokens=[4]))
+    assert time.monotonic() - started < 5
+    assert isinstance(raised.value, EngineLost)
+    assert stopped == ["process"]
+
+
+def test_a_decode_that_fails_for_another_reason_leaves_the_server_alone(monkeypatch):
+    stopped = []
+
+    def refused(url, body=None, *, timeout):
+        raise sglang.urllib.error.URLError(ConnectionRefusedError("refused"))
+
+    monkeypatch.setattr(sglang, "_post", refused)
+    monkeypatch.setattr(sglang, "stop_server", stopped.append)
+    engine = SGLangEngine(process="process", base_url="http://127.0.0.1:1", config={})
+    with pytest.raises(sglang.urllib.error.URLError):
+        engine.run(Batch(prompts=["hello"], output_tokens=[4]))
+    assert stopped == []
+
+
+@pytest.mark.parametrize(("setting", "decode", "startup"),
+                         [(None, 1800.0, 3600.0), ("45", 45.0, 45.0), ("0", None, float("inf"))])
+def test_the_workload_takes_both_deadlines_from_the_environment(monkeypatch, setting, decode, startup):
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.workloads import get_factory
+
+    monkeypatch.setattr(SGLangKind, "launch", lambda kind, config, **flags: None)
+    monkeypatch.setenv("GITM_SGLANG_MODEL", "Qwen/Qwen3-8B")
+    for name in ("GITM_DECODE_TIMEOUT_S", "GITM_BUILD_TIMEOUT_S"):
+        if setting is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, setting)
+    kind = get_factory("sglang-decode")(LoopConfig(workload="sglang-decode")).kind
+    assert (kind.decode_timeout_s, kind.ready_timeout_s) == (decode, startup)
+
+
+def test_launch_waits_for_the_kinds_startup_deadline_and_hands_the_engine_the_decode_one(tmp_path, monkeypatch):
+    waited = []
+    monkeypatch.setattr(sglang.subprocess, "Popen", lambda *args, **kwargs: "process")
+    monkeypatch.setattr(sglang, "wait_healthy", lambda base, process, timeout_s, log: waited.append(timeout_s))
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: {"version": "0.5.23"})
+    engine = SGLangKind(model="Qwen/Qwen3-8B", log_dir=tmp_path, ready_timeout_s=90.0,
+                        decode_timeout_s=45.0).launch({})
+    assert waited == [90.0]
+    assert engine.decode_timeout_s == 45.0
+
+
+def test_the_timeout_error_is_the_one_the_apply_path_catches():
+    from gitm.engines import interface
+    from gitm.optimizer import apply
+
+    assert apply.EngineTimeout is interface.EngineTimeout
+
+
+@dataclass
+class DyingKind(SGLangKind):
+    def launch_argv(self, config, port):
+        return [sys.executable, "-c", "import sys; print('out of memory on rank 0'); sys.exit(3)"]
+
+
+def test_a_server_that_dies_at_startup_is_reported_as_sglang_with_its_log(tmp_path):
+    with pytest.raises(LaunchError) as raised:
+        DyingKind(model="Qwen/Qwen3-8B", log_dir=tmp_path, ready_timeout_s=30.0).launch({})
+    message = str(raised.value)
+    assert message.startswith("SGLang did not start: the server exited with 3 ")
+    assert "vllm" not in message.lower()
+    assert "out of memory on rank 0" in message
+
+
+def test_request_records_need_the_token_count_too():
+    untimed = {"request_received_ts": 100.0, "first_token_latency": 0.25, "e2e_latency": 2.0}
+    assert request_records([untimed]) == []
+
+
+WITH_PRIORITIES = """\
+sglang:num_running_reqs{engine_type="unified",model_name="Qwen/Qwen3.8-27B",moe_ep_rank="0",pp_rank="0",priority="",tp_rank="0"} 38.0
+sglang:num_running_reqs{engine_type="unified",model_name="Qwen/Qwen3.8-27B",moe_ep_rank="0",pp_rank="0",priority="-9223372036854775808",tp_rank="0"} 38.0
+sglang:num_queue_reqs{engine_type="unified",model_name="Qwen/Qwen3.8-27B",moe_ep_rank="0",pp_rank="0",priority="",tp_rank="0"} 122.0
+sglang:num_queue_reqs{engine_type="unified",model_name="Qwen/Qwen3.8-27B",moe_ep_rank="0",pp_rank="0",priority="-9223372036854775808",tp_rank="0"} 122.0
+sglang:token_usage{engine_type="unified",model_name="Qwen/Qwen3.8-27B",moe_ep_rank="0",pp_rank="0",priority="",tp_rank="0"} 0.79
+"""
+
+
+def test_requests_count_once_when_the_server_also_reports_them_per_priority():
+    sample = sample_from_metrics(WITH_PRIORITIES, t_ns=1)
+    assert (sample.num_running, sample.num_waiting, sample.gpu_cache_usage) == (38, 122, 0.79)
+
+
+@pytest.mark.parametrize(("asked", "effective", "expected"), [(64, 38, 38), (None, 44, 44), (32, 44, 32), (64, None, 64)])
+def test_max_num_seqs_is_the_limit_the_server_runs_not_the_one_it_was_asked_for(monkeypatch, asked, effective,
+                                                                                expected):
+    info = {"max_running_requests": asked,
+            "internal_states": [{"max_running_requests": asked, "effective_max_running_requests_per_dp": effective}]}
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: info)
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
+    assert engine.knob_value("max_num_seqs") == expected
+
+
+def test_only_max_num_seqs_reads_the_running_request_limit(monkeypatch):
+    info = {"chunked_prefill_size": 8192, "internal_states": [{"effective_max_running_requests_per_dp": 38}]}
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: info)
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
+    assert engine.knob_value("max_num_batched_tokens") == 8192

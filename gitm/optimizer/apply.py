@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import yaml
 
-from gitm.engines.interface import EngineLost, SleepableEngine
+from gitm.engines.interface import EngineTimeout, SleepableEngine
 from gitm.kernels.spec import InterventionSpec
 
 if TYPE_CHECKING:
@@ -66,15 +66,6 @@ class ApplyResult:
         which history counts as a win.
         """
         return self.applied and not self.rolled_back and not self.restore_failed
-
-
-class EngineTimeout(EngineLost):
-    """An engine call ran past its deadline and the engine's processes were killed.
-
-    Raised by the workload's watchdog (K-2). The engine it was raised for is
-    gone: a candidate that timed out is a failed candidate, and a baseline that
-    timed out leaves nothing to measure against.
-    """
 
 
 class RestoreFailed(RuntimeError):

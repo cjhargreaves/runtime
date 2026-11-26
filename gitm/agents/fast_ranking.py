@@ -181,8 +181,8 @@ def fast_evidence(
         missing.append("preemptions: no vllm.num_preemptions rows (SGLang has no equivalent key), "
                        "so kv_cache_preemption cannot be detected")
     if engines == {"sglang"}:
-        missing.append("library: every lever in the library is written for vLLM decode, so none "
-                       "is ranked for SGLang rows")
+        missing.append("library: most levers in the library are written for vLLM decode, so only "
+                       "the ones SGLang also has are ranked for SGLang rows")
     if summary.peak_gpu_cache_usage is None:
         missing.append("kv_cache_usage: no KV-occupancy rows (SGLang's table has none), so "
                        "kv_cache_pressure cannot be detected")
@@ -257,9 +257,9 @@ def rank_fast(
     if ctx is None:
         # Without a gate the whole library is ranked, edge and HFT levers included, and a lever
         # for one engine would be recommended for another. The rows say what the box is running,
-        # so gate on that engine's workload. The library only has vLLM decode levers, so SGLang
-        # rows rank nothing (every lever is excluded as not applicable) rather than rank vLLM
-        # knobs. dtype is unknown here, so levers that need a dtype are excluded rather than
+        # so gate on that engine's workload. Most of the library is vLLM decode levers, so SGLang
+        # rows rank only the levers that also list sglang-decode, and the rest are excluded as
+        # not applicable rather than ranked as vLLM knobs. dtype is unknown here, so levers that need a dtype are excluded rather than
         # guessed; pass ctx to say more.
         workload = {"vllm": "vllm-decode", "sglang": "sglang-decode"}.get(engines[0])
         if workload is None:

@@ -231,9 +231,10 @@ def test_expanded_sweep_points_rank_under_their_levers_class_and_top_n_zero_is_e
     assert rank_fast(rows([8] * 10, [30] * 10), expanded, top_n=0).ranked.entries == []
 
 
-def test_sglang_rows_rank_no_vllm_lever_and_say_why(library):
+def test_sglang_rows_rank_only_the_levers_sglang_has_and_say_why(library):
     r = rank_fast(rows([8] * 10, [30] * 10, engine="sglang"), library, strict=False)
-    assert r.ranked.entries == []
+    assert {e.name for e in r.ranked.entries} == {
+        "max_num_batched_tokens_dynamic", "max_num_seqs_dynamic", "gpu_memory_utilization_dynamic"}
     assert r.ranked.excluded, "the library's levers should be listed as left out"
     assert any("sglang-decode" in why for _, why in r.ranked.excluded
                if why.startswith("not_applicable") or "workload" in why)
