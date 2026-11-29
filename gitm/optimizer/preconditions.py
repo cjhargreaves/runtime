@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -74,16 +74,22 @@ def _show(v: Any) -> Any:
     return sorted(v) if isinstance(v, set | frozenset) else v
 
 
+#: Words an engine reads as a switch: vLLM takes all of these, SGLang's ``--config``
+#: YAML takes on/off, true/false and yes/no (ENG-291).
+_ON_WORDS = frozenset({"on", "true", "yes", "y", "t"})
+_OFF_WORDS = frozenset({"off", "false", "no", "n", "f"})
+
+
 def _norm(v: Any) -> Any:
-    """One spelling per engine-arg value: on/off/true/false as bools, numbers as floats."""
+    """One spelling per engine-arg value: switch words as bools, numbers as floats."""
     if isinstance(v, bool) or v is None:
         return v
     if isinstance(v, int | float):
         return float(v)
     s = str(v).strip().lower()
-    if s in ("on", "true"):
+    if s in _ON_WORDS:
         return True
-    if s in ("off", "false"):
+    if s in _OFF_WORDS:
         return False
     try:
         return float(s)
@@ -91,23 +97,13 @@ def _norm(v: Any) -> Any:
         return s
 
 
-def _same(a: Any, b: Any) -> bool | None:
-    """Whether two engine-arg values are one setting: True, False, or None when unsure.
+def _same(a: Any, b: Any) -> bool:
+    """Whether two engine-arg values are one setting.
 
-    Unsure is a switch and a number that only Python's ``1.0 == True`` makes equal
-    (``True`` and ``1``, ``False`` and ``0``): the engine reads them alike, but
-    ``vllm_knobs.noop_reason`` keeps them apart. Each check keeps the lever when unsure.
+    A switch and its number are one setting (``True`` and ``1``, ``False`` and ``0``),
+    as every engine path gitm uses reads them (ENG-291).
     """
-    a, b = _norm(a), _norm(b)
-    if a != b:
-        return False
-    return True if isinstance(a, bool) == isinstance(b, bool) else None
-
-
-def _any_same(results: Iterable[bool | None]) -> bool | None:
-    """Any of several :func:`_same` answers: True if one is sure, else None if one is unsure."""
-    vals = list(results)
-    return True if True in vals else (None if None in vals else False)
+    return _norm(a) == _norm(b)
 
 
 def _is_on(v: Any) -> bool:
@@ -134,11 +130,11 @@ def _launch_meets(op: str, have: Any, want: Any) -> bool | None:
     if h is None:
         return False
     if op == "in":
-        return _any_same(_same(have, w) for w in (want if isinstance(want, list | tuple | set)
-                                                  else [want]))
+        return any(_same(have, w) for w in (want if isinstance(want, list | tuple | set)
+                                            else [want]))
     if op == "has":
         items = _items(have)
-        return None if items is None else _any_same(_same(x, want) for x in items)
+        return None if items is None else any(_same(x, want) for x in items)
     w = _norm(want)
     if isinstance(h, bool) != isinstance(w, bool):  # a switch has no order with a number
         return None
@@ -166,8 +162,7 @@ def _parent_unmet(name: str, cond: Any, args: Mapping[str, Any]) -> str | None:
         if met is None:
             return None
         return None if met else f"needs {name} {op} {want} in the launch; it is {have}"
-    return None if _same(have, cond) is not False else (
-        f"needs {name} = {cond} in the launch; it is {have}")
+    return None if _same(have, cond) else f"needs {name} = {cond} in the launch; it is {have}"
 
 
 def _no_op(spec: InterventionSpec, ctx: GateContext) -> str | None:
@@ -176,7 +171,7 @@ def _no_op(spec: InterventionSpec, ctx: GateContext) -> str | None:
     if args is None or spec.value_multiplier is not None or spec.value_multiplier_grid:
         return None
     pairs = spec.knobs or ({spec.knob: spec.value} if spec.value is not None else {})
-    if not pairs or any(k not in args or _same(args[k], v) is not True
+    if not pairs or any(k not in args or not _same(args[k], v)
                         for k, v in pairs.items()):
         return None
     return "no-op: already the launch value (" + ", ".join(

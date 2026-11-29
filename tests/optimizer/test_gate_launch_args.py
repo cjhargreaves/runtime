@@ -95,9 +95,10 @@ def test_a_different_value_is_kept(value, launch):
 
 @pytest.mark.parametrize("value, launch", [(0, False), (1, True), (False, 0), (True, "1"),
                                            ("on", 1)])
-def test_a_switch_and_a_number_are_different_settings(value, launch):
-    # As in vllm_knobs.noop_reason: True and 1 are not the same setting.
-    assert applicable(_spec("knob", value), _ctx(knob=launch))[0]
+def test_a_switch_and_its_number_are_one_setting(value, launch):
+    # Every engine path gitm uses reads 1 as on and 0 as off (ENG-291).
+    ok, reason = applicable(_spec("knob", value), _ctx(knob=launch))
+    assert not ok and reason.startswith("no-op")
 
 
 @pytest.mark.parametrize("cond, launch, kept", [
@@ -111,11 +112,29 @@ def test_a_parent_reads_a_switch_against_a_number_as_python_does(cond, launch, k
     assert applicable(_spec("child", 3, {"knob": cond}), _ctx(knob=launch))[0] is kept
 
 
-@pytest.mark.parametrize("launch", [0, 0.0, "0", 1, "1", 2, True, False, "on", "off"])
+@pytest.mark.parametrize("launch", [0, 0.0, "0", 1, "1", 2, True, False, "on", "off",
+                                    "yes", "no", "y", "n", "t", "f"])
 def test_a_launch_value_is_either_on_or_off(launch):
     ctx = _ctx(knob=launch)
     on, off = _spec("child", 3, {"knob": True}), _spec("child", 3, {"knob": False})
     assert applicable(on, ctx)[0] != applicable(off, ctx)[0]
+
+
+@pytest.mark.parametrize("launch, kept", [
+    ("no", False), ("n", False), ("f", False), ("No", False),
+    ("yes", True), ("y", True), ("t", True), ("YES", True),
+])
+def test_yes_and_no_read_as_the_engines_read_them(launch, kept):
+    # vLLM reads yes/y/t as on and no/n/f as off; a parent switch reads the same (ENG-291).
+    spec = _spec("enable_eplb", True, {"enable_expert_parallel": True})
+    assert applicable(spec, _ctx(enable_expert_parallel=launch))[0] is kept
+
+
+@pytest.mark.parametrize("value, launch", [(True, "yes"), (False, "no"), (True, "t"),
+                                           (False, "n"), ("on", "y"), ("off", "f")])
+def test_a_yes_or_no_launch_value_is_a_no_op(value, launch):
+    ok, reason = applicable(_spec("knob", value), _ctx(knob=launch))
+    assert not ok and reason.startswith("no-op")
 
 
 def test_a_switch_against_a_minimum_is_cant_tell():
