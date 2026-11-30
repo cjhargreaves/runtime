@@ -227,3 +227,16 @@ def test_cli_attaches_ceilings_to_records(tmp_path, capsys):
     assert "NULL, NULL, NULL, NULL, NULL" in capsys.readouterr().out
     assert main(["rows", "--ceilings", str(tmp_path / "ceilings.json"), str(tmp_path / "record.json")]) == 0
     assert "900.0, 800.0, 800.0, 'hbm', 'm'" in capsys.readouterr().out
+
+
+def test_a_collector_only_record_points_to_gap_rows(tmp_path, capsys):
+    # The ENG-238 harness writes no gitm.measurement: its rate is in the collector windows.
+    rec = {k: v for k, v in record().items() if k != "gitm.measurement"} | {"measured_by": "collector"}
+    with pytest.raises(ValueError, match="gitm.telemetry.gap") as e:
+        rows_from_record(rec)
+    assert "measured_by: collector" in str(e.value)
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    assert main(["rows", str(path)]) == 2
+    out = capsys.readouterr()
+    assert not out.out and "gap" in out.err and "Traceback" not in out.err

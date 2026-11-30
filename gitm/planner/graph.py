@@ -1,11 +1,11 @@
 """Predicted execution graph.
 
-A flat list of predicted nodes per decode step. v0 is intentionally simple:
+A flat list of predicted nodes per engine step. v0 is intentionally simple:
 attention QKV projection, attention score (GQA-aware), attention output, MLP
-gate+up, MLP down, vocab projection — one decode step worth.
+gate+up, MLP down, vocab projection — one step worth: a decode step, plus a
+prefill chunk when the batch carries one (dense full attention only).
 
-v0 emits one decode step worth of nodes; multi-step and dependency-edge
-modeling are on the roadmap.
+Multi-step and dependency-edge modeling are on the roadmap.
 """
 
 from __future__ import annotations
@@ -192,9 +192,18 @@ def predict_graph(
     hw: HardwareSpec | None = None,
     batch: BatchConfig | None = None,
 ) -> Graph:
-    """Emit a predicted execution graph for one decode step.
+    """Emit a predicted execution graph for one engine step.
 
     GQA-aware: KV-cache reads scale with ``num_kv_heads``, not ``n_heads``.
+
+    A prefill chunk (``batch.prefill_tokens``) rides in the same forward pass, as
+    under vLLM's chunked prefill, priced as the hybrid graph prices it: its tokens
+    are extra rows through every projection and the FFN, its query-key pairs are
+    the causal triangle over the chunk plus the cached context before it, and its
+    cache read is that context plus the chunk, once. Only the last token of each
+    prefilling request reaches ``lm_head``. With no prefill every expression is
+    the decode step's, unchanged. Linear-attention layers have no prefill term and
+    are refused rather than priced as decode.
     """
     model = model or ModelSpec()
     hw = hw or HardwareSpec()
@@ -202,6 +211,13 @@ def predict_graph(
 
     g = Graph(model=model, hw=hw, batch=batch)
     b = batch.batch
+    # Every token this step pushes through the projections and the FFN. Not
+    # ``positions_per_step``: this graph has never priced a draft chain.
+    rows = b + batch.prefill_tokens
+    p, ctx = batch.prefill_tokens, batch.prefill_context
+    if batch.is_prefill and not all(model.is_full_attention_layer(i) for i in range(model.n_layers)):
+        raise ValueError("predict_graph prices prefill for full-attention layers only; "
+                         "a linear-attention layer has no prefill term here")
     h = model.hidden
     kv_len = batch.kv_cache_len
     head_dim = model.head_dim
@@ -220,8 +236,8 @@ def predict_graph(
     for layer in range(model.n_layers):
         # QKV projection: matmul (b, h) @ (h, (n_h + 2*n_kv) * head_dim)
         qkv_out = (n_h + 2 * n_kv) * head_dim
-        flops = 2 * b * h * qkv_out
-        bytes_moved = dt * (b * h + b * qkv_out) + wb * h * qkv_out
+        flops = 2 * rows * h * qkv_out
+        bytes_moved = dt * (rows * h + rows * qkv_out) + wb * h * qkv_out
         g.nodes.append(
             PredictedNode("qkv_proj", layer, roofline("qkv_proj", flops, bytes_moved, hw))
         )
@@ -235,6 +251,19 @@ def predict_graph(
             # Reads: K, V over kv_len tokens, grouped to n_kv heads.
             kv_bytes = dt * 2 * kv_len * n_kv * head_dim * b
             attn_flops = 2 * b * n_h * head_dim * kv_len * 2  # qk + sv
+            if batch.is_prefill:
+                if batch.prefill_requests > 1:
+                    # The pairs below treat every prefill token as one prompt: two
+                    # independent 256-token prompts would be priced as one 512-token
+                    # triangle, nearly twice the attention work vLLM runs.
+                    raise ValueError("predict_graph needs per-request chunk and context lengths "
+                                     "to price more than one prefilling request")
+                # Causal triangle over the chunk plus every chunk token against
+                # the context cached before it; the chunk's own K/V is read as
+                # it is written, so it counts in the read with that context.
+                pairs = p * ctx + p * (p + 1) / 2.0
+                attn_flops += 2 * n_h * head_dim * pairs * 2
+                kv_bytes += dt * 2 * (ctx + p) * n_kv * head_dim
         else:
             # Read the recurrent state, update it, write it back: 2x state per
             # sequence. FLOPs are the state-sized matmuls, also context-free.
@@ -251,8 +280,8 @@ def predict_graph(
 
         # Output projection: (b, n_h * head_dim) @ (n_h * head_dim, h). Not h x h —
         # that is only the same matrix when n_h * head_dim == hidden.
-        flops = 2 * b * attn_width * h
-        bytes_moved = dt * (b * attn_width + b * h) + wb * attn_width * h
+        flops = 2 * rows * attn_width * h
+        bytes_moved = dt * (rows * attn_width + rows * h) + wb * attn_width * h
         g.nodes.append(
             PredictedNode("attn_out_proj", layer, roofline("attn_out_proj", flops, bytes_moved, hw))
         )
@@ -269,7 +298,7 @@ def predict_graph(
         # ``residuals()`` score each launch against the interval they span.
         moe_layer = model.is_moe_layer(layer)
         gate_up_flops, gate_up_bytes, down_flops, down_bytes = _ffn_terms(
-            model, b, moe_layer=moe_layer
+            model, rows, moe_layer=moe_layer
         )
         gate_up_op, down_op = ("moe_routed", "moe_routed") if moe_layer else (
             "mlp_gate_up", "mlp_down")
@@ -284,8 +313,11 @@ def predict_graph(
 
     # Final vocab projection. Priced at the activation width on purpose: fp8 and
     # int4 checkpoints conventionally leave lm_head unquantized.
-    flops = 2 * b * h * model.vocab
-    bytes_moved = dt * (b * h + h * model.vocab + b * model.vocab)
+    # One logits row per decode position and per prefilling request: only the
+    # last token of a prompt needs logits.
+    logits = b + (batch.prefill_requests if batch.is_prefill else 0)
+    flops = 2 * logits * h * model.vocab
+    bytes_moved = dt * (logits * h + h * model.vocab + logits * model.vocab)
     g.nodes.append(
         PredictedNode("lm_head", None, roofline("lm_head", flops, bytes_moved, hw))
     )
@@ -403,12 +435,11 @@ def predict_dense_graph(
 ) -> Graph:
     """:func:`predict_graph` behind the same signature the other families use.
 
-    ``predict_graph`` models one whole-model decode step: no tensor or expert
-    sharding, no prefill chunk, no draft chain. Each of those is refused here
-    rather than silently dropped — a TP=8 request answered with a TP=1 graph
-    reads as an 8x slower rank, and a prefill request answered with a decode
-    step reads as an absurdly fast prefill. DP is accepted: it replicates the
-    model, so per-rank cost is the single-replica step.
+    ``predict_graph`` models one whole-model step, a decode step plus any
+    prefill chunk riding with it: no tensor or expert sharding, no draft chain.
+    Each of those is refused here rather than silently dropped — a TP=8 request
+    answered with a TP=1 graph reads as an 8x slower rank. DP is accepted: it
+    replicates the model, so per-rank cost is the single-replica step.
     """
     batch = batch or BatchConfig()
     if sharding is not None and (sharding.tp > 1 or sharding.ep > 1):
@@ -416,9 +447,6 @@ def predict_dense_graph(
             f"the dense graph models one unsharded rank; tp={sharding.tp} "
             f"ep={sharding.ep} is not supported yet"
         )
-    if batch.is_prefill:
-        raise ValueError("the dense graph models a decode step only; prefill is "
-                         "not supported yet")
     if batch.speculative_tokens > 0:
         raise ValueError("the dense graph has no draft model; speculative "
                          "decoding is not supported")

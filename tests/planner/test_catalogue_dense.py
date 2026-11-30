@@ -116,13 +116,73 @@ def test_dense_family_rejects_unknown_spec_keys(tmp_path):
 @pytest.mark.parametrize("kw", [
     {"sharding": ShardingConfig(tp=2)},
     {"sharding": ShardingConfig(ep=2)},
-    {"batch": BatchConfig(prefill_tokens=512)},
     {"batch": BatchConfig(speculative_tokens=2)},
 ])
 def test_dense_refuses_what_it_does_not_model(kw):
     """Silently answering TP=2 with a TP=1 graph would read as a 2x slower rank."""
     with pytest.raises(ValueError):
         predict(LLAMA, **kw)
+
+
+# Qwen3-8B's shape (config.json at revision b968826d), the ENG-238 endpoint.
+QWEN3_8B = ModelSpec(name="Qwen/Qwen3-8B", hidden=4096, n_layers=36, n_heads=32, num_kv_heads=8,
+                     head_dim=128, intermediate=12288, dtype_bytes=2, vocab=151936)
+
+
+def _nodes(g):
+    return sum(n.prediction.flops for n in g.nodes), sum(n.prediction.bytes for n in g.nodes)
+
+
+def test_a_decode_step_is_unchanged_by_the_prefill_terms():
+    from gitm.planner.graph import predict_dense_graph
+    batch = BatchConfig(batch=4, kv_cache_len=700)
+    assert _nodes(predict_dense_graph(QWEN3_8B, batch=batch)) == _nodes(
+        predict_dense_graph(QWEN3_8B, batch=BatchConfig(batch=4, kv_cache_len=700, prefill_tokens=0)))
+    flops, _ = _nodes(predict_dense_graph(QWEN3_8B, batch=batch))
+    m, b = QWEN3_8B, 4
+    linear = m.n_layers * 2 * b * m.hidden * ((m.n_heads + 2 * m.num_kv_heads) * m.head_dim
+                                              + m.n_heads * m.head_dim + 3 * m.intermediate)
+    attn = m.n_layers * 4 * b * m.n_heads * m.head_dim * 700
+    assert flops == linear + attn + 2 * b * m.hidden * m.vocab
+
+
+def test_a_prefill_chunk_is_priced():
+    from gitm.planner.graph import predict_dense_graph
+    m, p = QWEN3_8B, 512
+    g = predict_dense_graph(m, batch=BatchConfig(batch=0, kv_cache_len=0, prefill_tokens=p))
+    flops, byts = _nodes(g)
+    linear = m.n_layers * 2 * p * m.hidden * ((m.n_heads + 2 * m.num_kv_heads) * m.head_dim
+                                              + m.n_heads * m.head_dim + 3 * m.intermediate)
+    causal = m.n_layers * 4 * m.n_heads * m.head_dim * p * (p + 1) / 2
+    # lm_head once for the one prefilling request, not once per prompt token.
+    assert flops == pytest.approx(linear + causal + 2 * m.hidden * m.vocab)
+    lm = next(n for n in g.nodes if n.op == "lm_head").prediction
+    assert lm.flops == 2 * m.hidden * m.vocab
+    # The weights are read once whatever the chunk size, so a 512-token chunk is
+    # compute-bound on H200-class peaks where a decode token is not.
+    assert byts < 2 * 16.4e9 * 1.05 and flops / byts > 100
+
+
+def test_more_than_one_prefilling_request_is_refused():
+    # Two independent 256-token prompts are two 256-token triangles, not one 512-token
+    # triangle; without each request's chunk and context the graph can't tell them apart.
+    from gitm.planner.graph import predict_dense_graph
+    with pytest.raises(ValueError, match="more than one prefilling request"):
+        predict_dense_graph(QWEN3_8B, batch=BatchConfig(batch=0, kv_cache_len=0, prefill_tokens=512,
+                                                        prefill_requests=2))
+
+
+def test_prefill_context_adds_the_cached_pairs_and_reads():
+    from gitm.planner.graph import predict_dense_graph
+    m = QWEN3_8B
+    def attn(ctx):
+        g = predict_dense_graph(m, batch=BatchConfig(batch=0, kv_cache_len=0, prefill_tokens=256,
+                                                     prefill_context=ctx))
+        return [(n.prediction.flops, n.prediction.bytes) for n in g.nodes
+                if n.op == "attn_score_value"][0]
+    (f0, b0), (f1, b1) = attn(0), attn(1024)
+    assert f1 - f0 == 4 * m.n_heads * m.head_dim * 256 * 1024
+    assert b1 - b0 == 2 * 2 * 1024 * m.num_kv_heads * m.head_dim
 
 
 def test_dense_accepts_data_parallel():

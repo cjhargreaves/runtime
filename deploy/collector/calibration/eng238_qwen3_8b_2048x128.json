@@ -1,0 +1,48 @@
+{
+  "source": "gitm.planner.phase_manifest: the dense planner graph, generated, not hand-edited.",
+  "chip": "NVIDIA H200",
+  "gpu_count": 1,
+  "driver_version": null,
+  "runtime_version": null,
+  "ceiling_method": "planner dense roofline (measured peaks, catalogue run 20261110T004939Z-peak-cal-h200-fa81): per-op larger of compute and HBM time, summed over each phase's steps",
+  "config": {
+    "model": "Qwen/Qwen3-8B",
+    "hf_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "engine": "vllm",
+    "engine_version": "0.31.0",
+    "engine_kwargs": {
+      "tensor_parallel_size": 1,
+      "max_num_seqs": 1,
+      "max_num_batched_tokens": 4096
+    },
+    "traffic": "sequential 2048-token prompts, 128 output tokens"
+  },
+  "runs": [
+    {
+      "run_id": "planner-qwen3-8b-2048x128",
+      "measured_at": null,
+      "phases": [
+        {
+          "phase": "prefill",
+          "compute_tok_s": 53716.720825519726,
+          "hbm_tok_s": 353029.65247791976,
+          "ceiling_tok_s": 53311.73896879616,
+          "binding": "mixed",
+          "tokens": 2048,
+          "steps": 1,
+          "measured": {}
+        },
+        {
+          "phase": "decode",
+          "compute_tok_s": 47908.445273120946,
+          "hbm_tok_s": 278.832555897358,
+          "ceiling_tok_s": 278.832555897358,
+          "binding": "hbm",
+          "tokens": 128,
+          "steps": 127,
+          "measured": {}
+        }
+      ]
+    }
+  ]
+}

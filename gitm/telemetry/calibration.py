@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -30,7 +31,8 @@ from pathlib import Path
 from typing import Any
 
 PHASES = ("prefill", "decode", "combined")
-BASES = ("step_span", "activity_union", "non_comm", "engine_decode", "engine_iteration")
+BASES = ("step_span", "activity_union", "non_comm", "engine_decode", "engine_iteration",
+         "collector_busy")
 BINDINGS = ("compute", "hbm", "mixed", "tie")
 
 #: Engine arguments that change the run but that a config may leave at their
@@ -112,12 +114,18 @@ class Ceiling:
     gpu_count: int
     ceiling_tok_s: float | None = None
     binding: str | None = None
+    #: Absent until ENG-206 composes it; a single GPU has no interconnect to bind.
+    interconnect_tok_s: float | None = None
 
     def __post_init__(self) -> None:
         ceiling, binding = _checked_ceiling(self.compute_tok_s, self.hbm_tok_s, self.ceiling_tok_s,
                                             self.binding, f"{self.phase} ceiling")
         object.__setattr__(self, "ceiling_tok_s", ceiling)
         object.__setattr__(self, "binding", binding)
+        link = self.interconnect_tok_s
+        if link is not None and not (math.isfinite(float(link)) and float(link) > 0):
+            raise ValueError(f"{self.phase} ceiling: interconnect_tok_s must be a positive, finite "
+                             f"rate, not {link!r}; omit it when no link rate is available")
 
     def fits(self, cfg_hash: str, phase: str, chip: str, gpu_count: int) -> bool:
         return (self.config_hash == cfg_hash and self.phase == phase
@@ -175,7 +183,7 @@ def _ceiling_fields(c: Ceiling | None) -> dict[str, Any]:
             "derived_ceiling_tok_s": c.ceiling_tok_s, "binding": c.binding, "ceiling_method": c.method}
 
 
-def _find_ceiling(ceilings: Iterable[Ceiling], cfg_hash: str, phase: str, chip: str,
+def find_ceiling(ceilings: Iterable[Ceiling], cfg_hash: str, phase: str, chip: str,
                   gpu_count: int) -> Ceiling | None:
     found = {c for c in ceilings if c.fits(cfg_hash, phase, chip, gpu_count)}
     if len(found) > 1:
@@ -191,8 +199,14 @@ def rows_from_record(record: Mapping[str, Any], ceilings: Sequence[Ceiling] = ()
     gpu = record.get("gitm.gpu") or {}
     if not gpu.get("name") or not gpu.get("count"):
         raise ValueError(f"{record.get('run_id')}: the record has no GPU name or count")
+    if (record.get("gitm.measurement") or {}).get("throughput_tok_s") is None:
+        # The ENG-238 harness measures from the collector, not the engine's own count.
+        raise ValueError(f"{record.get('run_id')}: the record has no gitm.measurement.throughput_tok_s"
+                         + (" (measured_by: collector)" if record.get("measured_by") == "collector" else "")
+                         + "; its rows come from its collector windows: python -m gitm.telemetry.gap "
+                         "RECORD --ceilings MANIFEST --rows")
     cfg_hash = config_hash(record["baseline_config"])
-    match = _find_ceiling(ceilings, cfg_hash, "combined", gpu["name"], int(gpu["count"]))
+    match = find_ceiling(ceilings, cfg_hash, "combined", gpu["name"], int(gpu["count"]))
     return [CalibrationRow(
         run_id=record["run_id"], phase="combined", measured_basis="engine_decode",
         measured_tok_s=float(record["gitm.measurement"]["throughput_tok_s"]),
@@ -212,7 +226,8 @@ def _phase_ceiling(manifest: Mapping[str, Any], run_id: str, phase: Mapping[str,
         raise ValueError(f"{run_id}: a ceiling needs a ceiling_method")
     return Ceiling(cfg_hash, phase["phase"], float(phase["compute_tok_s"]), float(phase["hbm_tok_s"]),
                    method, manifest["chip"], int(manifest["gpu_count"]),
-                   ceiling_tok_s=phase.get("ceiling_tok_s"), binding=phase.get("binding"))
+                   ceiling_tok_s=phase.get("ceiling_tok_s"), binding=phase.get("binding"),
+                   interconnect_tok_s=phase.get("interconnect_tok_s"))
 
 
 def rows_from_manifest(manifest: Mapping[str, Any], ceilings: Sequence[Ceiling] = ()) -> list[CalibrationRow]:
@@ -229,7 +244,7 @@ def rows_from_manifest(manifest: Mapping[str, Any], ceilings: Sequence[Ceiling] 
     rows = []
     for run in manifest["runs"]:
         for phase in run["phases"]:
-            ceiling = _phase_ceiling(manifest, run["run_id"], phase, cfg_hash) or _find_ceiling(
+            ceiling = _phase_ceiling(manifest, run["run_id"], phase, cfg_hash) or find_ceiling(
                 ceilings, cfg_hash, phase["phase"], shared["chip"], shared["gpu_count"])
             rows += [CalibrationRow(
                 run_id=run["run_id"], phase=phase["phase"], measured_basis=basis,
@@ -289,7 +304,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ceilings = [c for path in args.ceilings
                 for c in ceilings_from_manifest(json.loads(path.read_text(encoding="utf-8")))]
     for path in args.files:
-        for row in rows_from_file(path, ceilings):
+        try:
+            found = rows_from_file(path, ceilings)
+        except ValueError as e:
+            print(f"calibration: {path}: {e}", file=sys.stderr)
+            return 2
+        for row in found:
             print(insert_sql(row))
     return 0
 

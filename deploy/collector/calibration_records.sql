@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS calibration_records (
         CHECK (phase IN ('prefill', 'decode', 'combined')),
     measured_basis         text             NOT NULL
         CHECK (measured_basis IN ('step_span', 'activity_union', 'non_comm', 'engine_decode',
-                                  'engine_iteration')),
+                                  'engine_iteration', 'collector_busy')),
     measured_tok_s         double precision NOT NULL CHECK (measured_tok_s > 0),
     -- Null when no ceiling was derived for this config; the rate alone still shows drift.
     derived_compute_tok_s  double precision CHECK (derived_compute_tok_s > 0),
@@ -38,6 +38,16 @@ CREATE TABLE IF NOT EXISTS calibration_records (
     inserted_at            timestamptz      NOT NULL DEFAULT now(),
     PRIMARY KEY (run_id, phase, measured_basis)
 );
+
+-- A table made before a basis was added keeps its old CHECK (CREATE TABLE IF NOT EXISTS
+-- skips it), and rejects the new basis's rows. Replace it; reapplying this file is the
+-- migration. Every allowed basis is still allowed, so existing rows pass.
+ALTER TABLE calibration_records
+    DROP CONSTRAINT IF EXISTS calibration_records_measured_basis_check;
+ALTER TABLE calibration_records
+    ADD CONSTRAINT calibration_records_measured_basis_check
+        CHECK (measured_basis IN ('step_span', 'activity_union', 'non_comm', 'engine_decode',
+                                  'engine_iteration', 'collector_busy'));
 
 CREATE INDEX IF NOT EXISTS calibration_records_config_idx
     ON calibration_records (config_hash, phase, measured_basis, measured_at);
