@@ -1,0 +1,600 @@
+# Knob table for the MVP offline search (ENG-231): the rows the ranking uses, on SGLang
+# and vLLM. Read from each engine's own arg definitions at SGLang v0.5.23 and vLLM
+# v0.31.0 (2026-11-17).
+#
+# One row per concept. The concept name is vLLM's arg name, the same key PR #303's
+# SGLANG_FLAGS uses. Row keys:
+#   stage     topology | kernels | scheduler | speculation (the offline order, ENG-232)
+#   lossless  true: same math. numerics: same precision, but the reduction order or kernel
+#             changes, so rounding differs.
+#   restart   restart (the default) or rebuild
+#   sglang / vllm   the engine's flag, or null if the engine has no such knob
+#   values    the grid. A plain value is the same on both engines. A mapping gives the
+#             concept value (vLLM's spelling where vLLM has it) and, where it differs,
+#             each engine's spelling; null means that engine lacks the value.
+#   requires  model-filter conditions on GateContext facts (ENG-225's format), row-wide
+#             or per value
+#   with      per value: other concepts launched with it, which it can't run without
+#   parent    conditions on the launch's args (ENG-225's format): the knob does nothing
+#             unless these hold
+#   default   each engine's default, where it's a plain value: an unset knob (None in the
+#             launch) is read as this
+#
+# Left out: env vars, kernel env selectors, lossy args, args that change what the customer
+# gets, args that only turn a default optimization off, and knobs that need draft weights.
+
+version: {sglang: 0.5.23, vllm: 0.31.0}
+
+knobs:
+
+# ---------------------------------------------------------------- topology
+- concept: data_parallel_size
+  stage: topology
+  lossless: true
+  sglang: --dp-size
+  vllm: --data-parallel-size
+  default: {sglang: 1, vllm: 1}
+  values: [1, 2, 4, 8]
+
+- concept: decode_context_parallel_size
+  stage: topology
+  lossless: numerics
+  sglang: --dcp-size
+  vllm: --decode-context-parallel-size
+  default: {sglang: 1, vllm: 1}
+  requires: {tensor_parallel_size: {min: 2}}
+  values: [1, 2, 4, 8]
+
+- concept: enable_expert_parallel
+  stage: topology
+  lossless: true
+  sglang: --ep-size  # takes a size, not on/off: the engine layer (#303) sets it to TP
+  vllm: --enable-expert-parallel
+  default: {vllm: false}
+  requires: {is_moe: true, num_gpus: {min: 2}}
+  values:
+    - {value: true, sglang: null}
+
+- concept: enable_eplb
+  stage: topology
+  lossless: true
+  sglang: --enable-eplb
+  vllm: --enable-eplb
+  default: {sglang: false, vllm: false}
+  requires: {is_moe: true}
+  parent: {enable_expert_parallel: true}
+  values: [true]
+
+- concept: all2all_backend
+  stage: topology
+  lossless: true
+  sglang: --moe-a2a-backend
+  vllm: --all2all-backend
+  default: {vllm: allgather_reducescatter}
+  requires: {is_moe: true}
+  parent: {enable_expert_parallel: true}
+  values:
+    # SGLang's DeepEP takes a second flag (--deepep-mode), so those values are vLLM-only here.
+    - {value: deepep_high_throughput, sglang: null}
+    - {value: deepep_low_latency, sglang: null}
+    - {value: flashinfer_nvlink_one_sided, sglang: flashinfer}
+
+# ---------------------------------------------------------------- kernels
+# Kernel swaps have no telemetry signal, so they reach a plan through the exploration
+# slot, which takes the first value in this order that isn't the launch value (ENG-232).
+- concept: attention_backend
+  stage: kernels
+  lossless: numerics
+  sglang: --attention-backend
+  vllm: --attention-backend
+  values:
+    - {value: FLASH_ATTN, sglang: fa3, requires: {attention_kinds: {has: mha}}}
+    - {value: FLASHINFER, sglang: flashinfer, requires: {attention_kinds: {has: mha}}}
+    - {value: TRITON_ATTN, sglang: triton, requires: {attention_kinds: {has: mha}}}
+    - {value: FLASHMLA, sglang: flashmla, requires: {attention_kinds: {has: mla}}}
+    - {value: FLASH_ATTN_MLA, sglang: null, requires: {attention_kinds: {has: mla}}}
+    - {value: TRITON_MLA, sglang: triton, requires: {attention_kinds: {has: mla}}}
+
+- concept: moe_backend
+  stage: kernels
+  lossless: numerics
+  sglang: --moe-runner-backend
+  vllm: --moe-backend
+  requires: {is_moe: true}
+  values:
+    - {value: triton}
+    - {value: deep_gemm, requires: {weight_format: {in: [fp8]}}}
+    - {value: cutlass}
+    - {value: flashinfer_cutlass}
+    - {value: marlin, requires: {weight_format: {in: [int4, int8]}}}
+    - {value: humming}  # weight-format limits not read yet: can't tell, never rejects
+
+# ---------------------------------------------------------------- scheduler
+- concept: max_num_batched_tokens
+  stage: scheduler
+  lossless: true
+  sglang: --chunked-prefill-size
+  vllm: --max-num-batched-tokens
+  values: [2048, 4096, 8192, 16384, 32768]
+
+- concept: max_num_seqs
+  stage: scheduler
+  lossless: true
+  sglang: --max-running-requests
+  vllm: --max-num-seqs
+  values: [64, 128, 256, 512, 1024]
+
+- concept: gpu_memory_utilization
+  stage: scheduler
+  lossless: true
+  sglang: --mem-fraction-static  # weights + KV pool only; vLLM's covers the whole instance
+  vllm: --gpu-memory-utilization
+  default: {vllm: 0.92}
+  values: [0.85, 0.9, 0.95]
+
+# ---------------------------------------------------------------- speculation
+# Lossless only with exact verification: vLLM's default rejection sampling, and SGLang's
+# accept thresholds left at 1.0.
+- concept: speculative_method
+  stage: speculation
+  lossless: true
+  sglang: --speculative-algorithm
+  vllm: --speculative-config.method
+  values:
+    - {value: ngram, sglang: NGRAM, with: {num_speculative_tokens: 5}}
+    - {value: suffix, sglang: null, with: {num_speculative_tokens: 5}}
+    # SGLang's NEXTN needs num-steps, topk and draft tokens together: null until the table
+    # can carry per-engine companions.
+    - {value: mtp, sglang: null, requires: {mtp_layers: {min: 1}},
+       with: {num_speculative_tokens: 1}}
+
+- concept: num_speculative_tokens
+  stage: speculation
+  lossless: true
+  sglang: --speculative-num-draft-tokens
+  vllm: --speculative-config.num_speculative_tokens
+  parent: {speculative_method: true}
+  values: [2, 3, 5, 8]
+
+# ================================================================ more candidates
+# Ported from the 77-concept draft (built from each engine's arg definitions, 2026-11-17).
+# Tags the filter can't check yet were dropped (minimum SM, QK norm), so those read as
+# can't tell. A knob that needs two flags on an engine is null on that engine.
+
+- concept: tensor_parallel_size
+  stage: topology
+  lossless: numerics
+  sglang: --tp-size
+  vllm: --tensor-parallel-size
+  default: {sglang: 1, vllm: 1}
+  values: [1, 2, 4, 8]
+
+- concept: pipeline_parallel_size
+  stage: topology
+  lossless: true
+  sglang: --pp-size
+  vllm: --pipeline-parallel-size
+  default: {sglang: 1, vllm: 1}
+  requires:
+    num_gpus: {min: 2}
+  values: [1, 2]
+
+- concept: attn_dp_size
+  stage: topology
+  lossless: true
+  sglang: --attn-dp-size
+  vllm: null
+  default: {sglang: 1}
+  requires:
+    tensor_parallel_size: {min: 2}
+  values: [1, 2, 4, 8]
+
+- concept: dcp_comm_backend
+  stage: topology
+  lossless: numerics
+  sglang: --dcp-comm-backend
+  vllm: null  # vLLM's default is ag_rs and it crashed on a2a (Kimi job 267): nothing left
+  parent:
+    decode_context_parallel_size: {min: 2}
+  values: [ag_rs, a2a, fi_a2a]
+
+- concept: dcp_q_replicate
+  stage: topology
+  lossless: true
+  sglang: --dcp-replicate-q-proj
+  vllm: --dcp-q-replicate
+  requires:
+    attention_kinds: {has: mla}
+  parent:
+    decode_context_parallel_size: {min: 2}
+  values: [true, false]
+
+- concept: prefill_context_parallel_size
+  stage: topology
+  lossless: numerics
+  sglang: null
+  vllm: --prefill-context-parallel-size
+  default: {vllm: 1}
+  requires:
+    num_gpus: {min: 2}
+  values: [1, 2, 4]
+
+- concept: eplb_num_redundant_experts
+  stage: topology
+  lossless: true
+  sglang: --ep-num-redundant-experts
+  vllm: --eplb-config.num_redundant_experts
+  default: {sglang: 0, vllm: 0}
+  requires: {is_moe: true}
+  parent: {enable_eplb: true}
+  values: [0, 8, 16, 32]
+
+- concept: eplb_rebalance_interval
+  stage: topology
+  lossless: true
+  sglang: --eplb-rebalance-num-iterations
+  vllm: --eplb-config.step_interval
+  default: {sglang: 1000, vllm: 3000}
+  requires: {is_moe: true}
+  parent: {enable_eplb: true}
+  values: [500, 1000, 3000]
+
+- concept: expert_placement_strategy
+  stage: topology
+  lossless: true
+  sglang: null  # SGLang's only placement besides its default is a file path
+  vllm: --expert-placement-strategy
+  default: {vllm: linear}
+  requires: {is_moe: true}
+  parent: {enable_expert_parallel: true}
+  values: [linear, round_robin]
+
+- concept: enable_waterfill
+  stage: topology
+  lossless: true
+  sglang: --enable-waterfill
+  vllm: null
+  default: {sglang: false}
+  requires: {is_moe: true}
+  parent: {enable_expert_parallel: true, all2all_backend: {in: [deepep, megamoe]}}
+  values: [true]
+
+- concept: enable_dbo
+  stage: topology
+  lossless: true
+  sglang: --enable-two-batch-overlap
+  vllm: --enable-dbo
+  default: {sglang: false, vllm: false}
+  requires: {is_moe: true, num_gpus: {min: 2}}
+  parent: {enable_expert_parallel: true, all2all_backend: {in: [deepep_high_throughput, deepep_low_latency, deepep]}}
+  values: [true]
+
+- concept: enable_single_batch_overlap
+  stage: topology
+  lossless: true
+  sglang: --enable-single-batch-overlap
+  vllm: null
+  default: {sglang: false}
+  requires: {is_moe: true, num_gpus: {min: 2}}
+  parent: {enable_expert_parallel: true, all2all_backend: {in: [deepep_high_throughput, deepep_low_latency, deepep]}}
+  values: [true]
+
+- concept: enable_batch_sharded_sampling
+  stage: topology
+  lossless: true
+  sglang: null
+  vllm: --enable-batch-sharded-sampling
+  default: {vllm: false}
+  requires:
+    tensor_parallel_size: {min: 2}
+  values: [true]
+
+- concept: dp_lm_head
+  stage: topology
+  lossless: true
+  sglang: --enable-dp-lm-head
+  vllm: null
+  default: {sglang: false}
+  parent:
+    attn_dp_size: {min: 2}
+  values: [true]
+
+- concept: moe_dense_tp_size
+  stage: topology
+  lossless: numerics
+  sglang: --moe-dense-tp-size
+  vllm: null
+  requires:
+    is_moe: true
+    tensor_parallel_size: {min: 2}
+  values: [1]
+
+- concept: dp_load_balance_method
+  stage: topology
+  lossless: true
+  sglang: --load-balance-method
+  vllm: null
+  requires:
+    data_parallel_size: {min: 2}
+  values: [round_robin, total_requests, total_tokens]
+
+- concept: distributed_executor_backend
+  stage: topology
+  lossless: true
+  sglang: null
+  vllm: --distributed-executor-backend
+  default: {vllm: mp}
+  requires:
+    num_gpus: {min: 2}
+  values: [mp, ray]
+
+- concept: allreduce_fusion
+  stage: kernels
+  lossless: numerics
+  sglang: --flashinfer-allreduce-fusion-backend
+  vllm: --compilation-config.pass_config.fuse_allreduce_rms
+  requires:
+    tensor_parallel_size: {min: 2}
+  values:
+  - {value: true, sglang: auto}
+  - {value: trtllm, vllm: null}
+
+- concept: sequence_parallel
+  stage: kernels
+  lossless: numerics
+  sglang: --enable-layernorm-sp
+  vllm: --compilation-config.pass_config.enable_sp
+  default: {sglang: false}
+  requires:
+    tensor_parallel_size: {min: 2}
+  values: [true]
+
+- concept: async_tp
+  stage: kernels
+  lossless: numerics
+  sglang: null
+  vllm: --compilation-config.pass_config.fuse_gemm_comms
+  requires:
+    tensor_parallel_size: {min: 2}
+  values: [true]
+
+- concept: attention_backend_by_phase
+  stage: kernels
+  lossless: numerics
+  sglang: null
+  vllm: --attention-config.mla_prefill_backend
+  values:
+  - value: FLASH_ATTN
+    requires: &id001
+      attention_kinds: {has: mla}
+  - value: FLASHINFER
+    requires: *id001
+  - value: TRTLLM_RAGGED
+    requires: *id001
+
+- concept: flash_attn_version
+  stage: kernels
+  lossless: numerics
+  sglang: null
+  vllm: --attention-config.flash_attn_version
+  requires:
+    attention_kinds: {has: mha}
+  parent: {attention_backend: FLASH_ATTN}
+  values: [2, 3]  # 4 is SM100-only
+
+- concept: lean_attention
+  stage: kernels
+  lossless: numerics
+  sglang: --enable-lean-attention
+  vllm: null
+  values: [true, false]
+
+- concept: linear_backend
+  stage: kernels
+  lossless: numerics
+  sglang: null
+  vllm: --linear-backend
+  values: [cutlass, flashinfer_cutlass, flashinfer_cutedsl, flashinfer_trtllm, flashinfer_cudnn]
+
+- concept: qk_norm_rope_fusion
+  stage: kernels
+  lossless: numerics
+  sglang: --enable-fused-qk-norm-rope
+  vllm: --compilation-config.pass_config.enable_qk_norm_rope_fusion
+  values: [true]
+
+- concept: rope_kvcache_fusion
+  stage: kernels
+  lossless: numerics
+  sglang: null
+  vllm: --compilation-config.pass_config.fuse_rope_kvcache
+  values: [true]
+
+- concept: enable_flashinfer_autotune
+  stage: kernels
+  lossless: numerics
+  sglang: null
+  vllm: --enable-flashinfer-autotune
+  values: [true]
+
+- concept: model_impl
+  stage: kernels
+  lossless: numerics
+  sglang: null
+  vllm: --model-impl
+  values: [transformers]  # vllm is what auto picks
+
+- concept: torch_compile
+  stage: kernels
+  lossless: numerics
+  sglang: --enable-torch-compile
+  vllm: null
+  values:
+  - true
+
+- concept: performance_mode
+  stage: kernels
+  lossless: numerics
+  sglang: null
+  vllm: --performance-mode
+  default: {vllm: balanced}
+  values: [interactivity, throughput]
+
+- concept: cudagraph_mode
+  stage: kernels
+  lossless: true
+  sglang: null
+  vllm: --compilation-config.cudagraph_mode
+  default: {vllm: FULL_AND_PIECEWISE}
+  values: [PIECEWISE, FULL, FULL_DECODE_ONLY]
+
+- concept: max_cudagraph_capture_size
+  stage: scheduler
+  lossless: true
+  sglang: --cuda-graph-max-bs-decode
+  vllm: --max-cudagraph-capture-size
+  values: [128, 256, 512, 1024]
+
+- concept: max_prefill_tokens
+  stage: scheduler
+  lossless: true
+  sglang: --max-prefill-tokens
+  vllm: null
+  default: {sglang: 16384}
+  values: [8192, 16384, 32768]
+
+- concept: prefill_max_requests
+  stage: scheduler
+  lossless: true
+  sglang: --prefill-max-requests
+  vllm: null
+  values: [8, 32, 128]
+
+- concept: max_num_active_seqs
+  stage: scheduler
+  lossless: true
+  sglang: null
+  vllm: --max-num-active-seqs
+  values: [64, 128, 256]
+
+- concept: long_prefill_token_threshold
+  stage: scheduler
+  lossless: true
+  sglang: null
+  vllm: --long-prefill-token-threshold
+  values: [512, 2048, 8192]
+
+- concept: mixed_chunk
+  stage: scheduler
+  lossless: true
+  sglang: --enable-mixed-chunk
+  vllm: null
+  default: {sglang: false}
+  values: [true]
+
+- concept: prefill_interval
+  stage: scheduler
+  lossless: true
+  sglang: null
+  vllm: --prefill-schedule-interval
+  default: {vllm: 1}
+  requires:
+    data_parallel_size: {min: 2}
+  values: [1, 2, 4]
+
+- concept: prefill_delayer
+  stage: scheduler
+  lossless: true
+  sglang: --enable-prefill-delayer
+  vllm: null
+  default: {sglang: false}
+  parent:
+    attn_dp_size: {min: 2}
+  values: [true]
+
+- concept: min_free_slots_delay
+  stage: scheduler
+  lossless: true
+  sglang: --min-free-slots-delay
+  vllm: null
+  values: [2, 4, 8]
+
+- concept: num_continuous_decode_steps
+  stage: scheduler
+  lossless: true
+  sglang: --num-continuous-decode-steps
+  vllm: null
+  default: {sglang: 1}
+  values: [1, 2, 4]
+
+- concept: scheduler_recv_interval
+  stage: scheduler
+  lossless: true
+  sglang: --scheduler-recv-interval
+  vllm: null
+  default: {sglang: 1}
+  values: [1, 4, 16]
+
+- concept: scheduling_policy
+  stage: scheduler
+  lossless: true
+  sglang: --schedule-policy
+  vllm: null  # vLLM has fcfs and priority only; priority needs client priorities
+  default: {sglang: fcfs}
+  values:
+  - lpm
+  - {value: dfs_weight, sglang: dfs-weight}
+  - lof
+  - hrrn
+  - {value: shortest_prefill_first, sglang: shortest-prefill-first}
+
+- concept: schedule_conservativeness
+  stage: scheduler
+  lossless: true
+  sglang: --schedule-conservativeness
+  vllm: null
+  default: {sglang: 1.0}
+  values: [0.5, 1.0, 1.5]
+
+- concept: tokenizer_workers
+  stage: scheduler
+  lossless: true
+  sglang: --tokenizer-worker-num
+  vllm: null
+  default: {sglang: 1}
+  values: [1, 2, 4]
+
+- concept: block_size
+  stage: scheduler
+  lossless: true
+  sglang: --page-size
+  vllm: --block-size
+  default: {vllm: 16}
+  values: [16, 32, 64]
+
+- concept: prefix_cache_eviction
+  stage: scheduler
+  lossless: true
+  sglang: --radix-eviction-policy
+  vllm: null
+  default: {sglang: lru}
+  values: [lfu, slru, tlru]
+
+- concept: block_verification
+  stage: speculation
+  lossless: true
+  sglang: --speculative-use-block-verification
+  vllm: --speculative-config.rejection_sample_method
+  default: {vllm: standard}
+  parent: {speculative_method: mtp}
+  values:
+  - {value: block, sglang: null}  # its parent, MTP, has no SGLang spelling yet
+
+- concept: speculative_adaptive
+  stage: speculation
+  lossless: true
+  sglang: --speculative-adaptive
+  vllm: null
+  default: {sglang: false}
+  parent: {speculative_method: true}
+  values: [true]
