@@ -79,7 +79,9 @@ def test_vllm_window_gives_every_field_the_store_can_show():
     assert f["tpot_mean"] == pytest.approx(0.04)
     assert f["in_out_ratio"] == pytest.approx(10.0)
     assert f["prefix_hit"] == pytest.approx(0.25)
-    assert set(snap.missing) == {"tpot_p50", "tpot_p99", "stall_rate"}
+    # Everything but what the store can't show, and the GPU fields (no DCGM rows here).
+    assert {k for k in snap.missing if not k.startswith("gpu")} == {
+        "tpot_p50", "tpot_p99", "stall_rate"}
 
 
 def test_a_quantile_past_the_last_finite_bound_reports_that_bound():
@@ -183,3 +185,112 @@ def test_bad_windows_raise(change):
     s.windows[0].update(change)
     with pytest.raises(ValueError):
         s.snap()
+
+
+def test_dcgm_rows_give_gpu_means_and_the_spread_across_gpus():
+    # Two GPUs, two ticks: GPU 0 busier than GPU 1 (an uneven MoE layer looks like this).
+    s = vllm_store()
+    for t, (a, b) in enumerate([(0.9, 0.5), (0.7, 0.3)]):
+        s.row("nvidia.sm_active", a, ts=T0 + t, device_id=0)
+        s.row("nvidia.sm_active", b, ts=T0 + t, device_id=1)
+        s.row("nvidia.gr_engine_active", 0.4, ts=T0 + t, device_id=0)
+        s.row("nvidia.gr_engine_active", 0.6, ts=T0 + t, device_id=1)
+        s.row("nvidia.nvlink.tx_bytes_per_s", 2e9, ts=T0 + t, device_id=0)
+        s.row("nvidia.nvlink.tx_bytes_per_s", 4e9, ts=T0 + t, device_id=1)
+    f = s.snap(ttft_slo_s=0.5, tpot_slo_s=0.3, gpu_count=2).fields
+    assert f["gpus"] == 2
+    assert f["gpu_sm_active_mean"] == pytest.approx(0.6)
+    assert f["gpu_sm_active_spread"] == pytest.approx(0.4)  # 0.8 vs 0.4
+    assert f["gpu_gr_active_mean"] == pytest.approx(0.5)
+    assert f["gpu_nvlink_tx_gbs_mean"] == pytest.approx(3.0)
+
+
+def test_no_dcgm_rows_names_the_missing_gpu_source():
+    snap = vllm_store().snap(ttft_slo_s=0.5, tpot_slo_s=0.3)
+    assert "gpu_sm_active_spread" not in snap.fields
+    assert "--gpu-source dcgm" in snap.missing["gpu_sm_active_spread"]
+
+
+def test_a_gpu_row_without_a_device_is_a_problem_not_a_reading():
+    s = vllm_store()
+    s.row("nvidia.sm_active", 0.5)
+    snap = s.snap(ttft_slo_s=0.5, tpot_slo_s=0.3)
+    assert "gpu_sm_active_mean" not in snap.fields
+    assert any("no device_id" in p for p in snap.problems)
+
+
+def test_gpus_counts_devices_from_any_gpu_reading():
+    # No usable SM-active rows, but two devices report GR-engine activity.
+    s = vllm_store()
+    s.row("nvidia.gr_engine_active", 0.4, device_id=0)
+    s.row("nvidia.gr_engine_active", 0.6, device_id=1)
+    snap = s.snap(ttft_slo_s=0.5, tpot_slo_s=0.3, gpu_count=2)
+    assert snap.fields["gpus"] == 2
+    assert "gpu_sm_active_mean" in snap.missing
+
+
+def eight_gpus_one_busy():
+    # A model on 1 of the host's 8 GPUs: the collector reports all 8.
+    s = vllm_store()
+    s.row("nvidia.sm_active", 0.8, device_id=3)
+    for dev in (0, 1, 2, 4, 5, 6, 7):
+        s.row("nvidia.sm_active", 0.0, device_id=dev)
+    return s
+
+
+def test_gpu_fields_are_over_the_busiest_gpu_count_gpus():
+    snap = eight_gpus_one_busy().snap(ttft_slo_s=0.5, tpot_slo_s=0.3, gpu_count=1)
+    assert snap.fields["gpus"] == 1
+    assert snap.fields["gpu_sm_active_mean"] == pytest.approx(0.8)
+    assert snap.fields["gpu_sm_active_spread"] == 0
+    assert any("busiest (3), not 0, 1, 2, 4, 5, 6, 7" in p for p in snap.problems)
+
+
+def test_device_ids_sort_as_numbers():
+    s = vllm_store()
+    for dev in range(12):
+        s.row("nvidia.sm_active", 0.5 if dev in (2, 10) else 0.0, device_id=dev)
+    snap = s.snap(ttft_slo_s=0.5, tpot_slo_s=0.3, gpu_count=2)
+    assert any("busiest (2, 10), not 0, 1, 3, 4, 5, 6, 7, 8, 9, 11" in p for p in snap.problems)
+
+
+def test_gpus_without_activity_readings_cant_be_ranked():
+    # NVLink rows only: nothing says which GPU is the model's.
+    s = vllm_store()
+    s.row("nvidia.nvlink.tx_bytes_per_s", 0.0, device_id=0)
+    s.row("nvidia.nvlink.tx_bytes_per_s", 4e9, device_id=1)
+    snap = s.snap(ttft_slo_s=0.5, tpot_slo_s=0.3, gpu_count=1)
+    assert "gpu_nvlink_tx_gbs_mean" not in snap.fields
+    assert "0, 1 have no activity readings" in snap.missing["gpu_nvlink_tx_gbs_mean"]
+
+
+def test_more_than_one_gpu_without_gpu_count_leaves_the_gpu_fields_missing():
+    snap = eight_gpus_one_busy().snap(ttft_slo_s=0.5, tpot_slo_s=0.3)
+    for name in ("gpus", "gpu_sm_active_mean", "gpu_sm_active_spread"):
+        assert name not in snap.fields
+        assert "no gpu_count" in snap.missing[name]
+
+
+def test_fewer_gpus_than_gpu_count_leaves_the_gpu_fields_missing():
+    snap = eight_gpus_one_busy().snap(ttft_slo_s=0.5, tpot_slo_s=0.3, gpu_count=16)
+    assert "gpus" not in snap.fields
+    assert "fewer than gpu_count 16" in snap.missing["gpu_sm_active_mean"]
+
+
+def test_one_gpu_needs_no_gpu_count():
+    s = vllm_store()
+    s.row("nvidia.sm_active", 0.5, device_id=0)
+    f = s.snap(ttft_slo_s=0.5, tpot_slo_s=0.3).fields
+    assert f["gpus"] == 1 and f["gpu_sm_active_mean"] == pytest.approx(0.5)
+
+
+def test_a_gpu_count_below_one_raises():
+    with pytest.raises(ValueError, match="gpu_count"):
+        vllm_store().snap(gpu_count=0)
+
+
+def test_busy_frac_is_the_share_of_ticks_with_a_request_running():
+    s = Store()
+    s.gauge("vllm.num_requests_running", [0, 0, 0, 4, 8], ranks=2)
+    assert s.snap().fields["busy_frac"] == pytest.approx(0.4)
+    assert "busy_frac" in Store().snap().missing

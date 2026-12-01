@@ -7,12 +7,25 @@ names, so the signatures don't change between vLLM and SGLang.
 Fields:
 
 * **load:** ``offered_rate`` (from the caller: the store can't see the load generator),
-  ``served_rate``, ``served_frac``, ``running_p50/p90``, ``waiting_p50/p90``, and
-  ``waiting_growth`` (mean waiting in the second half of the ticks minus the first).
+  ``served_rate``, ``served_frac``, ``running_p50/p90``, ``waiting_p50/p90``,
+  ``waiting_growth`` (mean waiting in the second half of the ticks minus the first), and
+  ``busy_frac`` (share of ticks with a request running, to read the GPU means over busy
+  time).
 * **KV:** ``kv_p90`` and ``preempt_per_s``.
 * **latency:** ``ttft_p50/p99`` and ``miss_ttft`` from the TTFT buckets; ``tpot_mean`` from
   TPOT's sum and count; ``miss_tpot`` from the ITL buckets.
 * **traffic shape:** ``in_p50/p90``, ``out_p50/p90``, ``in_out_ratio``, ``prefix_hit``.
+* **GPU (DCGM, when the collector runs with ``--gpu-source dcgm``):** ``gpus`` (devices the
+  fields are over), ``gpu_sm_active_mean``, ``gpu_sm_active_spread`` (max - min over GPUs of each
+  GPU's window mean: uneven GPUs, e.g. MoE experts), ``gpu_gr_active_mean`` (low while
+  requests run: the GPU waits on the host), ``gpu_dram_active_mean``,
+  ``gpu_tensor_active_mean`` (fractions, 0-1) and ``gpu_nvlink_tx_gbs_mean`` (GB/s per
+  GPU). Means are over every tick in the windows, idle ones too. The keys are the same on
+  both engines. The collector reads every GPU on the host, so the caller passes
+  ``gpu_count``, the GPUs the model runs on: if DCGM saw more, the fields are over the
+  busiest ``gpu_count`` and the rest are named in ``problems``. With no ``gpu_count`` and
+  more than one GPU, fewer GPUs than ``gpu_count``, or a GPU with no activity reading to
+  rank it by, the GPU fields are missing.
 
 Engine gauges are summed across DP ranks per tick (vLLM labels each rank's series), so
 ``running``, ``waiting`` and ``kv_p90`` are totals; the signatures divide by the DP size.
@@ -40,7 +53,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-__all__ = ["KEYS", "Snapshot", "snapshot"]
+__all__ = ["GPU_KEYS", "KEYS", "Snapshot", "snapshot"]
 
 #: Engine-neutral reading -> its core key per engine (the collector's alias tables).
 #: ``None``: that engine's alias table has no key for it yet (ENG-233 for SGLang).
@@ -61,6 +74,17 @@ KEYS: dict[str, dict[str, str | None]] = {
     "prefix_hits": {"vllm": "vllm.prefix_cache_hits", "sglang": None},
     "prefix_hit_rate": {"vllm": None, "sglang": "sglang.radix_cache_hit_rate"},
 }
+#: DCGM fields the collector writes per GPU (``device_id`` on each row), engine-neutral.
+GPU_KEYS: dict[str, str] = {
+    "sm_active": "nvidia.sm_active",
+    "gr_active": "nvidia.gr_engine_active",
+    "dram_active": "nvidia.dram_active",
+    "tensor_active": "nvidia.tensor_pipe_active",
+    "nvlink_tx": "nvidia.nvlink.tx_bytes_per_s",
+}
+_GPU_OF = {v: k for k, v in GPU_KEYS.items()}
+#: GPU readings that are 0-1 activity fractions, to rank devices by how busy they are.
+_ACTIVITY = ("sm_active", "gr_active", "dram_active", "tensor_active")
 #: Gauges summed across DP ranks per tick. SGLang's hit rate is a rate, so it's averaged.
 _GAUGES = ("running", "waiting", "kv_usage")
 
@@ -139,6 +163,11 @@ def _le(raw: Any) -> float | None:
         return None
 
 
+def _device_order(dev: str) -> tuple[int, str]:
+    """Sort key for device ids: numeric order for integer ids ("2" before "10")."""
+    return len(dev), dev
+
+
 def _pct(values: list[float], q: float) -> float:
     s = sorted(values)
     i = q * (len(s) - 1)
@@ -153,6 +182,7 @@ def snapshot(
     ttft_slo_s: float | None = None,
     tpot_slo_s: float | None = None,
     offered_rate: float | None = None,
+    gpu_count: int | None = None,
 ) -> Snapshot:
     """The snapshot over ``windows`` (rows of the ``windows`` table) from their ``metrics`` rows.
 
@@ -161,6 +191,8 @@ def snapshot(
     wins = list(windows)
     if not wins:
         raise ValueError("no windows")
+    if gpu_count is not None and gpu_count < 1:
+        raise ValueError(f"gpu_count must be at least 1, not {gpu_count}")
     hosts = {w.get("host_name") for w in wins}
     engines = {w.get("engine_name") for w in wins}
     if len(hosts) != 1 or len(engines) != 1:
@@ -187,7 +219,17 @@ def snapshot(
     #: closed without deltas (rejected batch, failed final scrape), has gauges only.
     closed: set[str] = set()
     problems: list[str] = []
+    #: GPU reading -> device -> values over the windows' ticks.
+    gpu: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for i, r in enumerate(metrics):
+        if r.get("key") in _GPU_OF and str(r.get("window_id")) in keep:
+            v, dev = r.get("value"), r.get("device_id")
+            if dev is None or isinstance(v, bool) or not isinstance(v, int | float) \
+                    or not math.isfinite(v) or v < 0:
+                problems.append(f"row {i} {r.get('key')}: no device_id, or an unusable value")
+            else:
+                gpu[_GPU_OF[r["key"]]][str(dev)].append(float(v))
+            continue
         reading = of.get(r.get("key"))
         if reading is None or str(r.get("window_id")) not in keep:
             continue
@@ -254,6 +296,9 @@ def snapshot(
             out[f"{prefix}_p50"], out[f"{prefix}_p90"] = _pct(series, 0.5), _pct(series, 0.9)
         else:
             missing[f"{prefix}_p50"] = missing[f"{prefix}_p90"] = why(reading)
+        if reading == "running":
+            put("busy_frac", sum(v > 0 for v in series) / len(series) if series else None,
+                why(reading))
         if reading == "waiting":
             if len(series) >= 2:
                 half = len(series) // 2
@@ -318,6 +363,43 @@ def snapshot(
         out["in_out_ratio"] = pin.total / pout.total
     else:
         missing["in_out_ratio"] = "needs the sums of both token-length histograms"
+    no_gpu = "no {} rows in these windows (is the collector running with --gpu-source dcgm?)"
+    #: GPU reading -> device -> its mean over the windows' ticks.
+    means = {name: {dev: sum(vs) / len(vs) for dev, vs in per_dev.items() if vs}
+             for name, per_dev in gpu.items()}
+    # A device counts if any of its GPU rows was usable, not only its SM-active ones.
+    devices = {dev for per_dev in means.values() for dev in per_dev}
+    unusable = None
+    if gpu_count is None and len(devices) > 1:
+        unusable = (f"DCGM saw {len(devices)} GPUs and no gpu_count was given: can't tell "
+                    "which ones the model runs on")
+    elif gpu_count is not None and 0 < len(devices) < gpu_count:
+        unusable = f"DCGM saw {len(devices)} GPUs, fewer than gpu_count {gpu_count}"
+    elif gpu_count is not None and len(devices) > gpu_count:
+        # The collector reads every GPU on the host; keep the busiest, as gap.py does.
+        unranked = [d for d in sorted(devices, key=_device_order)
+                    if not any(d in means.get(n, {}) for n in _ACTIVITY)]
+        if unranked:
+            unusable = (f"DCGM saw {len(devices)} GPUs, more than gpu_count {gpu_count}, and "
+                        f"{', '.join(unranked)} have no activity readings to rank them by")
+        else:
+            ranked = sorted(sorted(devices, key=_device_order),
+                            key=lambda d: -max(means.get(n, {}).get(d, 0.0) for n in _ACTIVITY))
+            kept, dropped = (sorted(ds, key=_device_order)
+                             for ds in (ranked[:gpu_count], ranked[gpu_count:]))
+            devices = set(kept)
+            problems.append(f"DCGM saw {len(ranked)} GPUs; GPU fields are over the {gpu_count} "
+                            f"busiest ({', '.join(kept)}), not {', '.join(dropped)}")
+    for name, key in GPU_KEYS.items():
+        per_gpu = [] if unusable else [m for d, m in means.get(name, {}).items() if d in devices]
+        reason = unusable or no_gpu.format(key)
+        field_ = "gpu_nvlink_tx_gbs_mean" if name == "nvlink_tx" else f"gpu_{name}_mean"
+        scale = 1e-9 if name == "nvlink_tx" else 1.0
+        put(field_, sum(per_gpu) / len(per_gpu) * scale if per_gpu else None, reason)
+        if name == "sm_active":
+            put("gpu_sm_active_spread", max(per_gpu) - min(per_gpu) if per_gpu else None, reason)
+    put("gpus", float(len(devices)) if devices and not unusable else None,
+        unusable or no_gpu.format(", ".join(GPU_KEYS.values())))
     if engine == "sglang":
         put("prefix_hit", sum(hit_rates) / len(hit_rates) if hit_rates else None,
             why("prefix_hit_rate"))
