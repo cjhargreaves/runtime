@@ -1672,6 +1672,11 @@ def _check_node_health_window(path: Path) -> CheckResult:
     )
 
 
+def node_health_window_ok(path: Path | str) -> bool:
+    """ENG-81 gate: True only when ``node_health_window.json`` reports ``healthy: true``."""
+    return _check_node_health_window(Path(path)).status == "pass"
+
+
 def _aggregate(checks: list[CheckResult]) -> Verdict:
     if any(c.status == "fail" for c in checks):
         return "invalid_run"

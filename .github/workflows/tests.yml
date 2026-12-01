@@ -54,7 +54,8 @@ jobs:
           # Deliberately without constraints.txt: CI resolves the newest allowed
           # dependencies as a drift canary (statsmodels 0.15 broke Granger).
           # Production images pin versions through constraints.txt.
-          pip install -e ".[dev]"
+          # cutover: fastapi/uvicorn/httpx for gitm.cutover proxy + pass harness.
+          pip install -e ".[dev,cutover]"
 
       - name: Run pytest
         run: pytest
