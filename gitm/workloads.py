@@ -815,10 +815,12 @@ def _sglang_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     (unset: SGLang picks), GITM_SGLANG_PROMPTS (256) x GITM_SGLANG_MAX_TOKENS (512),
     GITM_SGLANG_LOG_DIR (the working directory) for the server logs.
     GITM_SGLANG_TRUST_REMOTE_CODE=1 lets the server run the model repo's own code.
+    The server must be the pinned SGLang version. GITM_SGLANG_VERSION names another
+    version to require, and an empty value turns the check off.
     GITM_BUILD_TIMEOUT_S and GITM_DECODE_TIMEOUT_S work as for vllm-decode.
     """
     from gitm.engines.interface import Batch
-    from gitm.engines.sglang import SGLangKind
+    from gitm.engines.sglang import SGLANG_VERSION, SGLangKind
 
     model = os.environ.get("GITM_SGLANG_MODEL")
     if not model:
@@ -829,6 +831,7 @@ def _sglang_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     kind = SGLangKind(model=model, tp=int(os.environ.get("GITM_SGLANG_TP", "1")),
                       mem_fraction_static=float(mem_fraction) if mem_fraction else None,
                       trust_remote_code=os.environ.get("GITM_SGLANG_TRUST_REMOTE_CODE") == "1",
+                      required_version=os.environ.get("GITM_SGLANG_VERSION", SGLANG_VERSION) or None,
                       ready_timeout_s=_timeout_s("GITM_BUILD_TIMEOUT_S", 3600.0) or float("inf"),
                       decode_timeout_s=_timeout_s("GITM_DECODE_TIMEOUT_S", 1800.0),
                       log_dir=Path(os.environ.get("GITM_SGLANG_LOG_DIR", ".")))

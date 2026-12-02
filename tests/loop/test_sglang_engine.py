@@ -182,6 +182,52 @@ def test_failed_version_read_stops_the_server(tmp_path, monkeypatch):
     assert stopped == ["process"]
 
 
+def _launch_reporting(version, tmp_path, monkeypatch, **fields):
+    stopped = []
+    monkeypatch.setattr(sglang.subprocess, "Popen", lambda *args, **kwargs: "process")
+    monkeypatch.setattr(sglang, "wait_healthy", lambda *args: None)
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: {"version": version})
+    monkeypatch.setattr(sglang, "stop_server", stopped.append)
+    kind = SGLangKind(model="moonshotai/Kimi-K2.6", log_dir=tmp_path, **fields)
+    return kind, stopped
+
+
+def test_a_server_on_another_sglang_version_is_refused_and_stopped(tmp_path, monkeypatch):
+    kind, stopped = _launch_reporting("1.0.0", tmp_path, monkeypatch)
+    with pytest.raises(LaunchError, match="installed SGLang is 1.0.0, the loop is pinned to 0.5.23"):
+        kind.launch({})
+    assert stopped == ["process"]
+
+
+def test_a_server_that_reports_no_version_is_refused(tmp_path, monkeypatch):
+    kind, stopped = _launch_reporting("", tmp_path, monkeypatch)
+    with pytest.raises(LaunchError, match="an unknown version"):
+        kind.launch({})
+    assert stopped == ["process"]
+
+
+def test_the_pinned_version_launches(tmp_path, monkeypatch):
+    kind, stopped = _launch_reporting(sglang.SGLANG_VERSION, tmp_path, monkeypatch)
+    assert kind.launch({}).version == "0.5.23"
+    assert stopped == []
+
+
+@pytest.mark.parametrize("fields, version", [({"required_version": "1.0.0"}, "1.0.0"),
+                                             ({"required_version": None}, "9.9.9")])
+def test_the_required_version_can_be_changed_or_turned_off(tmp_path, monkeypatch, fields, version):
+    kind, stopped = _launch_reporting(version, tmp_path, monkeypatch, **fields)
+    assert kind.launch({}).version == version
+    assert stopped == []
+
+
+def test_the_pin_matches_the_version_the_knob_table_was_read_from():
+    import yaml
+
+    import gitm.optimizer.knob_table as knob_table
+    table = yaml.safe_load((Path(knob_table.__file__).parent / "knob_table.yaml").read_text())
+    assert str(table["version"]["sglang"]) == sglang.SGLANG_VERSION
+
+
 def test_a_config_that_cannot_launch_is_a_launch_error(tmp_path):
     kind = SGLangKind(model="moonshotai/Kimi-K2.6", log_dir=tmp_path)
     with pytest.raises(LaunchError, match="block_size"):

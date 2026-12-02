@@ -131,6 +131,9 @@ def _post(url: str, body: Mapping[str, Any] | None = None, *, timeout: float | N
         return response.read()
 
 
+SGLANG_VERSION = "0.5.23"
+
+
 @dataclass
 class SGLangEngine:
     process: subprocess.Popen
@@ -221,6 +224,7 @@ class SGLangKind:
     ready_timeout_s: float = 3600.0
     decode_timeout_s: float | None = None
     log_dir: Path = Path(".")
+    required_version: str | None = SGLANG_VERSION
     name: str = "sglang"
     metric_keys: Mapping[str, str] = field(default_factory=lambda: dict(SGLANG_METRIC_KEYS))
 
@@ -302,4 +306,8 @@ class SGLangKind:
         except BaseException:
             engine.stop()
             raise
+        if self.required_version and engine.version != self.required_version:
+            engine.stop()
+            raise LaunchError(f"the installed SGLang is {engine.version or 'an unknown version'}, "
+                              f"the loop is pinned to {self.required_version}")
         return engine
