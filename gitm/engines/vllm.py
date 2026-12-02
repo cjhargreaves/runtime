@@ -31,6 +31,9 @@ HF_CONFIG_PATHS = (
 )
 
 
+VLLM_VERSION = "0.31.0"
+
+
 def installed_version() -> str:
     try:
         return importlib.metadata.version("vllm")
@@ -188,6 +191,7 @@ class VLLMKind:
     stop_llm: Callable[[Any], None]
     sampling_params: Callable[..., Any]
     tracing: bool = False
+    required_version: str | None = VLLM_VERSION
     name: str = "vllm"
     metric_keys: Mapping[str, str] = field(default_factory=lambda: dict(VLLM_METRIC_KEYS))
 
@@ -221,6 +225,10 @@ class VLLMKind:
 
     def launch(self, config: Mapping[str, Any], *, traced: bool = False,
                labels: bool = True) -> VLLMEngine:
+        version = installed_version()
+        if self.required_version and version != self.required_version:
+            raise LaunchError(f"the installed vLLM is {version or 'an unknown version'}, "
+                              f"the loop is pinned to {self.required_version}")
         requested = dict(config)
         eager = traced and self.tracing
         os.environ["VLLM_PORT"] = str(workloads._free_port())
@@ -230,4 +238,4 @@ class VLLMKind:
         except Exception as error:
             raise LaunchError(f"vLLM did not start: {error}{spawn_hint(error)}") from error
         return VLLMEngine(llm=llm, config=requested, sampling_params=self.sampling_params,
-                          stop_llm=self.stop_llm, version=installed_version())
+                          stop_llm=self.stop_llm, version=version)

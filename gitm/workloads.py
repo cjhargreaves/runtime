@@ -440,6 +440,8 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
 
     Reads its config from the environment:
         GITM_VLLM_MODEL       HF model id (default facebook/opt-125m)
+        GITM_VLLM_VERSION     the vLLM version the loop requires (default the pinned
+                              one, empty turns the check off)
         GITM_VLLM_PROMPTS     number of prompts to decode (default 256)
         GITM_VLLM_MAX_TOKENS  tokens to generate per prompt (default 512).
                               The old 64 x 128 decoded in ~1.4 s on an RTX 4050
@@ -758,10 +760,11 @@ def _vllm_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     # GITM_VLLM_ENFORCE_EAGER asks otherwise. Every keep then has to beat the
     # engine people actually run.
     from gitm.engines.interface import Batch
-    from gitm.engines.vllm import VLLMKind
+    from gitm.engines.vllm import VLLM_VERSION, VLLMKind
 
     kind = VLLMKind(base=dict(_base_kwargs), build=_build_engine, stop_llm=_shutdown_engine,
-                    sampling_params=SamplingParams, tracing=tracing)
+                    sampling_params=SamplingParams, tracing=tracing,
+                    required_version=os.environ.get("GITM_VLLM_VERSION", VLLM_VERSION) or None)
     engine = kind.launch(kind.base_config(), traced=True)
     traffic = os.environ.get("GITM_VLLM_TRAFFIC")
     traffic_summary: dict[str, Any] | None = None

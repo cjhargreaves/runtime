@@ -14,6 +14,12 @@ import pytest
 from gitm.tracer.schema import KernelEvent, MemcpyEvent, SyncEvent, Trace
 
 
+@pytest.fixture(autouse=True)
+def vllm_version_check_off(monkeypatch):
+    """The suite runs without vLLM installed, so the vllm-decode workload does not check its version."""
+    monkeypatch.setenv("GITM_VLLM_VERSION", "")
+
+
 @pytest.fixture
 def without_vllm(monkeypatch):
     """vLLM is not importable for the duration of the test, wherever it runs.

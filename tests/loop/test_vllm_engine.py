@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 import types
@@ -190,3 +191,59 @@ def test_rejects_lets_a_change_turn_on_its_own_prerequisite(kind):
     engine = kind.launch(kind.base_config())
     assert kind.rejects(engine, {"long_prefill_token_threshold": 512,
                                  "enable_chunked_prefill": True}) is None
+
+
+def test_another_vllm_version_is_refused_before_anything_is_built(kind):
+    pinned = dataclasses.replace(kind, required_version=vllm_engine.VLLM_VERSION)
+    built = len(FakeLLM.built)
+    with pytest.raises(LaunchError, match="installed vLLM is 0.30.0, the loop is pinned to 0.31.0"):
+        pinned.launch(pinned.base_config())
+    assert len(FakeLLM.built) == built
+
+
+def test_a_vllm_with_no_version_is_refused(kind, monkeypatch):
+    monkeypatch.setattr(vllm_engine, "installed_version", lambda: "")
+    pinned = dataclasses.replace(kind, required_version=vllm_engine.VLLM_VERSION)
+    with pytest.raises(LaunchError, match="an unknown version"):
+        pinned.launch(pinned.base_config())
+
+
+def test_the_pinned_vllm_version_launches(kind, monkeypatch):
+    monkeypatch.setattr(vllm_engine, "installed_version", lambda: vllm_engine.VLLM_VERSION)
+    pinned = dataclasses.replace(kind, required_version=vllm_engine.VLLM_VERSION)
+    assert pinned.launch(pinned.base_config()).version == "0.31.0"
+
+
+@pytest.mark.parametrize(("setting", "installed", "required"), [(None, "0.31.0", "0.31.0"), ("0.30.0", "0.30.0", "0.30.0"),
+                                                               ("", "9.9.9", None)])
+def test_the_vllm_workload_reads_the_required_version(kind, monkeypatch, setting, installed, required):
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.workloads import get_factory
+
+    monkeypatch.setattr(vllm_engine, "installed_version", lambda: installed)
+    if setting is None:
+        monkeypatch.delenv("GITM_VLLM_VERSION")
+    else:
+        monkeypatch.setenv("GITM_VLLM_VERSION", setting)
+    runner = get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
+    assert runner.kind.required_version == required
+    assert runner.engine.version == installed
+
+
+def test_the_vllm_workload_refuses_another_version_by_default(kind, monkeypatch):
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.workloads import get_factory
+
+    monkeypatch.delenv("GITM_VLLM_VERSION")
+    with pytest.raises(LaunchError, match="pinned to 0.31.0"):
+        get_factory("vllm-decode")(LoopConfig(workload="vllm-decode"))
+
+
+def test_the_vllm_pin_matches_the_version_the_knob_table_was_read_from():
+    from pathlib import Path
+
+    import yaml
+
+    import gitm.optimizer.knob_table as knob_table
+    table = yaml.safe_load((Path(knob_table.__file__).parent / "knob_table.yaml").read_text())
+    assert str(table["version"]["vllm"]) == vllm_engine.VLLM_VERSION
