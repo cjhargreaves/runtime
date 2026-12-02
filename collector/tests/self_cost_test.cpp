@@ -27,8 +27,9 @@ struct FakeProcess {
 };
 
 TickCost tick(double total_ms, double scrape = 0, double gpu = 0, double merge = 0, double emit = 0,
-              std::uint64_t backlog = 0) {
+              std::uint64_t backlog = 0, double log = 0) {
     TickCost t;
+    t.log_read_ms = log;
     t.tick_ms = total_ms;
     t.prom_scrape_ms = scrape;
     t.gpu_poll_ms = gpu;
@@ -70,13 +71,13 @@ TEST_CASE("a window's total holds means and peaks over its ticks, then starts ov
     FakeProcess proc;
     SelfCost sc(proc.reader(), t0);
 
-    sc.record(tick(2.0, 1.0, 0.5, 0.25, 0.25, 10), t0 + 1s);
+    sc.record(tick(2.0, 1.0, 0.5, 0.25, 0.25, 10, 0.1), t0 + 1s);
     proc.rss = 300'000'000;
     proc.threads = 6;
-    sc.record(tick(4.0, 3.0, 0.5, 0.25, 0.25, 30), t0 + 2s);
+    sc.record(tick(4.0, 3.0, 0.5, 0.25, 0.25, 30, 0.2), t0 + 2s);
     proc.rss = 200'000'000;
     proc.threads = 5;
-    sc.record(tick(3.0, 2.0, 0.5, 0.25, 0.25, 20), t0 + 3s);
+    sc.record(tick(3.0, 2.0, 0.5, 0.25, 0.25, 20, 0.6), t0 + 3s);
 
     const auto w = sc.take_window();
     REQUIRE(w.has_value());
@@ -84,6 +85,7 @@ TEST_CASE("a window's total holds means and peaks over its ticks, then starts ov
     REQUIRE_THAT(w->tick_ms_max, WithinAbs(4.0, 1e-9));
     REQUIRE_THAT(w->prom_scrape_ms_mean, WithinAbs(2.0, 1e-9));
     REQUIRE_THAT(w->gpu_poll_ms_mean, WithinAbs(0.5, 1e-9));
+    REQUIRE_THAT(w->log_read_ms_mean, WithinAbs(0.3, 1e-9));
     REQUIRE_THAT(w->merge_ms_mean, WithinAbs(0.25, 1e-9));
     REQUIRE_THAT(w->emit_ms_mean, WithinAbs(0.25, 1e-9));
     REQUIRE(w->rss_bytes_last == 200'000'000);
@@ -97,6 +99,7 @@ TEST_CASE("a window's total holds means and peaks over its ticks, then starts ov
     const auto next = sc.take_window();
     REQUIRE(next.has_value());
     REQUIRE_THAT(next->tick_ms_max, WithinAbs(1.0, 1e-9));
+    REQUIRE(next->log_read_ms_mean == 0.0);
     REQUIRE(next->backlog_rows_max == 0);
 }
 

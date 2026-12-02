@@ -10,11 +10,12 @@ from pathlib import Path
 
 from audit_phase import normalized_uuid, read_jsonl
 
+# Keys and attributes as the collector stores them (collector/data/dcgm_fields.json).
 FIELDS = (
-    (1002, "nvidia.sm_active", "fraction"),
-    (1005, "nvidia.dram_active", "fraction"),
-    (1011, "nvidia.nvlink.tx_bytes_per_s", "bytes/s"),
-    (1012, "nvidia.nvlink.rx_bytes_per_s", "bytes/s"),
+    (1002, "hw.gpu.sm.active", {}, "fraction"),
+    (1005, "hw.gpu.dram.active", {}, "fraction"),
+    (1011, "hw.gpu.nvlink.throughput", {"network.io.direction": "transmit"}, "bytes/s"),
+    (1012, "hw.gpu.nvlink.throughput", {"network.io.direction": "receive"}, "bytes/s"),
 )
 DEVICE = re.compile(
     r"^\|\s*(\d+)\s*\|\s*Name:[^\n]*\n"
@@ -61,7 +62,7 @@ def audit(root):
         gpu = int(match[1])
         gpu_uuid = ids[gpu]
         receipt_times[gpu].append(stamp)
-        for (field, key, unit), item in zip(FIELDS, match.groups()[1:], strict=True):
+        for (field, key, attributes, unit), item in zip(FIELDS, match.groups()[1:], strict=True):
             if item == "N/A":
                 continue
             value = float(item)
@@ -77,11 +78,12 @@ def audit(root):
                     "rank": workers[gpu_uuid],
                     "field_id": field,
                     "key": key,
+                    "attributes": attributes,
                     "unit": unit,
                     "value": value,
                 }
             )
-    expected = {(gpu, field) for gpu in ids for field, _, _ in FIELDS}
+    expected = {(gpu, field) for gpu in ids for field, _, _, _ in FIELDS}
     if set(availability) != expected or min(availability.values()) < 2:
         raise ValueError("fewer than two finite in-load DCGM samples per GPU and field")
     if any(positives[gpu, field] == 0 for gpu, field in expected):

@@ -6,14 +6,24 @@
 
 | Part | What it does |
 | -- | -- |
-| vLLM scrape | Parses Prometheus text; `data/vllm_aliases.json` maps 20 vLLM metric names to gitm keys. Unmapped `vllm:*` names are recorded once per start as `vllm.unmapped.*`. |
-| GPU source | `--gpu-source dcgm` (DCGM 4.7 C API, 19 fields from `data/dcgm_fields.json`: power, temperature, utilization, clocks, throttle, ECC, profiling fractions, per-GPU NVLink totals), `fake` for tests, or `none`. |
-| Windows | Gauges are stored every tick; counters and histograms as one delta per window. Each `windows` row records host, model, engine name and version, and tick coverage (expected, taken, skipped, scrape failures, dropped batches). |
+| vLLM scrape | Parses Prometheus text; `data/vllm_aliases.json` maps 34 vLLM metric names to gitm keys (`data/sglang_aliases.json` 38 SGLang names). `data/signal_names.json` stores the signals both engines report under one engine-agnostic key (e.g. `gen_ai.server.requests.running`, `gen_ai.server.kv_cache.capacity`) and both engines' server args as one `gen_ai.server.args` row (only the settings on its `allowed_args` list, so credentials are never stored) with shared names for the settings they share, so one query reads either engine; a signal the engines expose in different shapes can be reshaped first (keep listed label values, map label values, drop buckets, scale, coarsen or sum over labels, rename labels, sum engine-log fields per window; docs/data-tables.md); code reading the engine keys for these must switch to the shared ones. Every engine key has an entry (the collector exits 1 otherwise), so no `vllm.*`/`sglang.*` key is stored: one-engine signals get OTel-style keys, log rows included. The one exception: unmapped `vllm:*` names are recorded once per start as `vllm.unmapped.*`, so the key alone identifies them. |
+| GPU source | `--gpu-source dcgm` (DCGM 4.7 C API, 29 fields from `data/dcgm_fields.json` (3 NVLink 5 only), stored under OTel `hw.*` keys: power, temperature, utilization, clocks, throttle, ECC, XID, HBM row remap, NVLink errors (CRC on NVLink 4; malformed, symbol and effective on NVLink 5), memory used, profiling fractions, per-GPU NVLink totals), `fake` for tests, or `none`. |
+| Windows | Gauges are stored every tick; counters and histograms as one delta per window; info rows once per label set, `gauge_on_change` rows (start time, memory sizes) when first seen and when they change, unmapped rows once per collector start, and the `gen_ai.server.args` row once per engine start. Each `windows` row records host, model, engine name and version, and tick coverage (expected, taken, skipped, scrape failures, dropped batches). |
 | Writer | A separate thread writes to Postgres; the scrape thread never touches the DB. |
 | Self-cost | Process CPU, memory, threads, tick and per-stage time, and writer backlog over each window's ticks, stored on its `windows` row when it closes (`self_*` columns). Not logged. |
-| Recovery | Closes windows left open by a hard kill at the next start, handles pauses and clock jumps, and closes a window at its last good scrape, with the deltas up to it, when a counter goes down (an engine or GPU restart). A Postgres outage loses no window: a closing batch that fails to write waits (up to 64 windows) and is retried before each new batch, so its deltas land after the database returns; only gauge batches written during the outage are lost, counted in the window's `batches_dropped` (the next tick reads gauges again). The stale-window sweep runs on every new connection and spares this process's open windows, so a window the collector gave up on is closed too. Each connect attempt is capped at 5 s (`PGCONNECT_TIMEOUT`, unless you set it, or `connect_timeout` in `--db`), and on shutdown with the database down gauge batches are skipped, so a Ctrl-C returns in about one timeout per closing batch. |
+| Recovery | Closes windows left open by a hard kill at the next start, handles pauses and clock jumps, and closes a window at its last good scrape, with the deltas up to it, when a counter goes down or a `gauge_on_change` value such as vLLM's start time changes (an engine or GPU restart), checked before the scrape is assigned to a window, so the next window carries the new engine's version. A Postgres outage loses no window: a closing batch that fails to write waits (up to 10 minutes of windows) and is retried before each new batch, so its deltas land after the database returns; only gauge batches written during the outage are lost, counted in the window's `batches_dropped` (the next tick reads gauges again). The stale-window sweep runs on every new connection and spares this process's open windows, so a window the collector gave up on is closed too. Each connect attempt is capped at 5 s (`PGCONNECT_TIMEOUT`, unless you set it, or `connect_timeout` in `--db`), and on shutdown with the database down gauge batches are skipped, so a Ctrl-C returns in about one timeout per closing batch. |
 
 Not in v1: kernel traces, OTLP spans, per-link NVLink, the optimization loop (the `run_records` table exists but is empty).
+
+GPU generation gaps (Blackwell, NVLink 5), unverified for lack of a Blackwell node:
+- NVLink 5 has no CRC total: 497 (`error.type=nvlink_crc`) is NVLink 4 (Hopper) only. Blackwell splits link errors into malformed packets (1204), symbol errors (1214) and effective errors (1219), stored as `hw.errors` with `error.type` `nvlink_rx_malformed`, `nvlink_rx_symbol`, `nvlink_effective`. They are not a 1:1 substitute for CRC errors; read all `nvlink_*` error types for link integrity on either generation.
+- The three NVLink 5 fields are in the table (DCGM 4.7.1's header: NVLink 5+ only, totals over all links) but have never been read on hardware. On the H200 they read blank and store no row (1219 showed N/A in job 820's `dcgmi dmon`).
+- Row remap (393–396) is assumed to work on Blackwell; not checked.
+
+Open normalisation items:
+- Attribute names: only shared-key and OTel-defined ones are renamed; the rest stay the engine's.
+
+Known gap, vLLM server args: vLLM exposes its run config only in its start log, its process command line, or `/server_info` behind `VLLM_SERVER_DEV_MODE=1` (not for production: dev mode also enables engine-changing endpoints such as `/sleep` and `/collective_rpc`). Always on, it exposes only `vllm:cache_config_info`, `/version` and `/v1/models`. So without `--engine-config`, vLLM's `gen_ai.server.args` row holds only `cache.block_size` and `cache.cache_dtype` (from `cache_config_info`); parallel sizes, scheduler limits, compilation and CUDA-graph settings, the attention, MoE and all-reduce backends, model shape and the calibration id are not stored. A guaranteed source is still to be designed. See docs/windows-and-rows.md.
 
 ## Build
 
@@ -75,15 +85,17 @@ build/gitm-collector --url http://127.0.0.1:8000/metrics \
 | Flag | Default | |
 | -- | -- | -- |
 | `--url` | probe | metrics URL. Omit it and the collector tries `http://localhost:8000/metrics` (vLLM), then `http://localhost:30000/metrics` (SGLang), and exits 2 asking for `--url` if neither answers. The engine is identified from the metric-family prefix (`vllm:`/`vllm_`, `sglang:`/`sglang_`) and its alias table is loaded to match |
-| `--db` | | libpq connection string |
-| `--host` | | label stored on every window |
+| `--db` | `$GITM_PG_URL`, else `host=/var/run/postgresql dbname=gitm` | libpq connection string |
+| `--host` | the machine's hostname | label stored on every window |
 | `--gpu-source` | `none` | `none`, `fake` or `dcgm` |
 | `--dcgm-host` | `localhost` | `host` or `host:port` of `nv-hostengine` |
-| `--window-ms` / `--window-s` | 120000 / 120 | window length (pass one) |
+| `--engine-config` | | JSON file of the engine's launch args, keys named `vllm.<group>.<name>` (e.g. `vllm.parallel.tensor_parallel_size`) or `gitm.*`, stored in `gen_ai.server.args` (the `vllm.` prefix dropped); read again at every version probe, including after an engine restart |
+| `--engine-log` | | the engine's log file (e.g. `vllm serve ... \| tee FILE`); the lines in `data/<engine>_engine_log.json` become rows (per step, both engines: `gen_ai.server.step.prefill` / `.decode`, value = step time on vLLM with `--enable-logging-iteration-details`, NaN on SGLang; SGLang also `gen_ai.server.request.finished`; rows are per phase, so a vLLM mixed step's time is on both rows: don't sum time over both phases, see docs/windows-and-rows.md) |
+| `--window-ms` / `--window-s` | 1000 / 1 | window length (pass one) |
 | `--tick-ms` | 1000 | poll period |
 
 Stop with **one** Ctrl-C. That closes the open window, with its self-cost. Run it on the same node as the engine, since overhead measured over a tunnel is the wrong machine's.
 
 ## Layout
 
-`src/` code, `data/` alias and DCGM field tables, `tests/` Catch2 tests with real vLLM fixtures. The schema is in `../deploy/collector/schema.sql`; design in the Telemetry Design Note.
+`src/` code, `data/` alias, signal-name, engine-log and DCGM field tables, `tests/` Catch2 tests with real vLLM fixtures. The schema is in `../deploy/collector/schema.sql`; design in the Telemetry Design Note.

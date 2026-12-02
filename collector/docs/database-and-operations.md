@@ -18,7 +18,7 @@ Tables are defined in `../deploy/collector/schema.sql` (apply it once; Postgres 
 | `self_rss_bytes_last`, `self_rss_bytes_max` | close | its resident memory at the last tick, and the peak |
 | `self_threads_last`, `self_threads_max` | close | its thread count |
 | `self_tick_ms_mean`, `self_tick_ms_max` | close | whole-tick time |
-| `self_prom_scrape_ms_mean`, `self_gpu_poll_ms_mean`, `self_merge_ms_mean`, `self_emit_ms_mean` | close | mean time per stage |
+| `self_prom_scrape_ms_mean`, `self_gpu_poll_ms_mean`, `self_log_read_ms_mean`, `self_merge_ms_mean`, `self_emit_ms_mean` | close | mean time per stage; `self_log_read_ms_mean` is reading and parsing the engine log (0 without `--engine-log`) |
 | `self_backlog_rows_max` | close | most rows waiting for the writer |
 | `inserted_at`, `updated_at` | automatic | `updated_at` is set by a trigger on update |
 
@@ -43,6 +43,26 @@ select window_id, window_start, window_end from windows where host_name = '<labe
 -- when did data stop?
 select key, max(sample_ts) from metrics where host_name = '<label>' group by key order by 2 desc limit 3;
 
+-- server args, either engine (one row per engine start; shared names from signal_names.json; before it: <engine>.server_args)
+select sample_ts, attributes->>'parallel.tensor_parallel_size' tp, attributes->>'scheduler.max_num_seqs' max_seqs,
+       attributes->>'attention.backend' attn, attributes->>'cache.block_size' block
+from metrics where host_name = '<label>' and key = 'gen_ai.server.args' order by sample_ts desc;
+
+-- engine steps per window, by phase (from --engine-log; either engine; step time is NaN on SGLang).
+-- step_ms counts a vLLM mixed step in both phases; for total step time, sum decode rows plus prefill rows
+-- with attributes->>'gen_ai.server.step.mixed' = 'false' (windows-and-rows.md, step rows)
+select window_id, key phase, count(*) steps, sum((attributes->>'gen_ai.server.step.tokens')::int) tokens,
+       sum(value) filter (where value <> 'NaN') step_ms
+from metrics where host_name = '<label>' and key in ('gen_ai.server.step.prefill', 'gen_ai.server.step.decode')
+group by 1, 2 order by 1, 2;
+
+-- total step time per window, each vLLM step once (NaN on SGLang rows is filtered out)
+select window_id, sum(value) step_ms from metrics where host_name = '<label>' and value <> 'NaN'
+  and (key = 'gen_ai.server.step.decode'
+       or (key = 'gen_ai.server.step.prefill' and attributes->>'gen_ai.server.step.mixed' = 'false'))
+group by 1 order by 1;
+
+
 -- remove one run's rows
 delete from metrics where host_name = '<label>';
 delete from windows where host_name = '<label>';
@@ -53,7 +73,7 @@ delete from windows where host_name = '<label>';
 The writer is the only thread that touches Postgres, and a Postgres outage must not cost a window its deltas.
 
 - **Gauge batch fails:** discarded and counted in its window's `batches_dropped`. The next tick reads the gauges again.
-- **Closing batch fails** (it carries the deltas and the coverage): it waits in a queue of up to 64 windows and is retried, oldest first, before every new batch. Its rows are cleared once they commit, so a retry cannot insert them twice, and a window row that already exists is reused. An outage shorter than 64 windows (about 2 h at 120 s windows, about 1 min at 1 s) loses no deltas; the windows that closed during it are written, with coverage, when the database returns. Past 64 the oldest is given up on (logged, counted in `batches_dropped`) and its window row is left to the sweep.
+- **Closing batch fails** (it carries the deltas and the coverage): it waits in a queue and is retried, oldest first, before every new batch. Its rows are cleared once they commit, so a retry cannot insert them twice, and a window row that already exists is reused. The queue holds 10 minutes of windows (600 at 1 s, 5 at 120 s, at least 1), so an outage shorter than 10 minutes loses no deltas; the windows that closed during it are written, with coverage, when the database returns. Past that the oldest is given up on (logged, counted in `batches_dropped`) and its window row is left to the sweep.
 - **Connect attempts** are capped at 5 s (`PGCONNECT_TIMEOUT`), so a host that drops packets cannot hold the writer for the kernel's TCP timeout (about two minutes). A refused connection (the default socket) fails at once.
 - **Statements** are capped at 10 s: each waits on the socket against a deadline, so a database that accepts the connection and then freezes cannot block the writer. A timeout is a write error; the connection is dropped and the paths above apply.
 - **Queue full** (`--max-queue`, 1024 batches): new gauge batches are dropped and counted. A closing batch is never dropped for this reason; there is at most one per window, so memory stays bounded.
@@ -77,6 +97,9 @@ Cumulative since start; the difference between two lines is that interval.
 | `batches_dropped` | batches dropped: queue full, or a closing batch given up on |
 | `rows_written`, `write_errors` | rows committed; failed write attempts |
 | `gpu_read_failures` | failed DCGM reads |
+| `log_read_failures` | failed engine-log reads (`--engine-log`) |
+| `log_lines_unparsed` | log lines that matched a line's `contains` but not its regex (or had a non-number value) |
+| `log_lines_missed` | skipped `sequence` values (e.g. vLLM steps never logged) |
 | `last_tick_us`, `max_tick_us` | latest and slowest tick |
 
 `final` has the same fields. Three more counters are kept (counter resets, pauses, stale windows closed) but appear only as the event lines below, not in this line.
@@ -92,7 +115,7 @@ Measured on the H200 node (8 GPUs, 120 s windows), from the log this replaced: S
 | Line | Meaning |
 | -- | -- |
 | `scrape failed: <reason>` / `scrape recovered` | printed once per outage and once on recovery |
-| `a counter went down ...` | a reset closed the window, with its deltas up to the last good scrape |
+| `the engine or a GPU restarted ...` | a reset (a counter went down or a start time changed) closed the window, with its deltas up to the last good scrape |
 | `the wall clock moved N s against the loop's clock ...` | a pause or clock step closed the window, with its deltas up to the last good scrape |
 | `write failed: ...` | one failed write attempt (with the libpq reason) |
 | `closed N window(s) left open by an earlier run or a lost connection` | the sweep closed stale windows |
@@ -105,7 +128,7 @@ Measured on the H200 node (8 GPUs, 120 s windows), from the log this replaced: S
 | Situation | What the collector does |
 | -- | -- |
 | engine down or `/metrics` unreachable | counts scrape failures, logs once, writes no rows (GPU rows included, because the GPU read follows a successful scrape), keeps trying every tick; the open window closes when scraping resumes or the collector stops |
-| engine restarts | counters go down: the window closes with its deltas up to the last scrape before the restart, and a new one opens |
+| engine restarts | a counter goes down or a `gauge_on_change` value (vLLM's start time) changes: the window closes with its deltas up to the last scrape before the restart, the version and config are read again, and a new one opens |
 | engine hangs inside a scrape | the scrape times out (`--timeout-ms`); the loop skips missed ticks |
 | Postgres down | see the outage section; the scrape thread keeps ticking |
 | nv-hostengine unreachable at start | exit 1 |
@@ -118,14 +141,14 @@ Measured on the H200 node (8 GPUs, 120 s windows), from the log this replaced: S
 ctest --test-dir build --timeout 60 --output-on-failure
 ```
 
-133 tests (Catch2, with real vLLM metric fixtures in `tests/fixtures/`). The database tests use `GITM_PG_URL` (default `postgresql://gitm:gitm_dev@localhost:5432/gitm`, the compose database; `docker compose -f ../deploy/collector/docker-compose.yml up -d`) and touch only rows whose host starts with `catch2-test-host-` (one per test process, so `ctest -j` is safe). They are written to skip when Postgres is not reachable, but on a machine where the port accepts connections and nothing answers (a paused Docker Desktop), they hang until the timeout instead. A green run without a database has not tested the writer; run `ctest -R "stale|window|loop"` and check those tests take more than 0.01 s each.
+201 test cases (Catch2, with real vLLM metric fixtures in `tests/fixtures/`). The database tests use `GITM_PG_URL` (default `postgresql://gitm:gitm_dev@localhost:5432/gitm`, the compose database; `docker compose -f ../deploy/collector/docker-compose.yml up -d`) and touch only rows whose host starts with `catch2-test-host-` (one per test process, so `ctest -j` is safe). They are written to skip when Postgres is not reachable, but on a machine where the port accepts connections and nothing answers (a paused Docker Desktop), they hang until the timeout instead. A green run without a database has not tested the writer; run `ctest -R "stale|window|loop"` and check those tests take more than 0.01 s each.
 
 ## Known gaps
 
-- SGLang metric names a table misses are not recorded (only `vllm:*` names are, as `vllm.unmapped.*`).
 - GPU rows depend on a successful engine scrape: when the engine is down, GPU telemetry stops with it.
 - The engine-version endpoint for SGLang (`/get_server_info`, then `/server_info`) was confirmed to answer on SGLang 0.5.23 (`/get_server_info` returned the version); other SGLang builds are unverified.
 - Gauge batches lost in a database outage (and unmapped-name and info rows they carried) are not recovered; only closing batches are retried.
+- Blackwell (NVLink 5): no NVLink CRC total (497 is Hopper only); the NVLink 5 error totals 1204, 1214 and 1219 are collected as `hw.errors` (`nvlink_rx_malformed`, `nvlink_rx_symbol`, `nvlink_effective`) but have never been read on hardware, and row remap (393–396) is unchecked there. On the H200 the NVLink 5 fields read blank and store no row.
 - No per-link NVLink rows: the field table asks only for the per-GPU totals (1011, 1012). The collector supports `link` fields, but none is requested.
 - Not built: kernel-trace ingest, DCGM profiling pause/resume, OTLP spans.
 - A DCGM profiling watch and a CUPTI profiling session can contend; the collector never pauses profiling. On the H200 node a CUPTI Activity-only tracer showed no contention with the collector's watch in a direct test, but the tracer itself crashed an engine in one long run, so this is not fully cleared.

@@ -173,7 +173,7 @@ def test_only_gpu_rows_with_the_engine_down_rank_nothing(library):
 
 
 def test_unrelated_keys_are_ignored():
-    noise = [{"window_id": "w", "host_name": "h", "sample_ts": T0, "key": "hw.gpu.power",
+    noise = [{"window_id": "w", "host_name": "h", "sample_ts": T0, "key": "hw.power",
               "value": 500.0}]
     assert fast_evidence(noise).summary is None
 

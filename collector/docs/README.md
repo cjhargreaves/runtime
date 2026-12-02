@@ -22,7 +22,7 @@ gitm-collector --gpu-source dcgm --host <label>
 - Loads that engine's alias table from `data/` beside the binary.
 - Writes to the node's own Postgres (`host=/var/run/postgresql dbname=gitm`, as the OS user) unless `GITM_PG_URL` or `--db` says otherwise.
 - Every tick (1 s): one scrape, one GPU read; gauges are stored as read.
-- Every window (120 s): counters and histograms are stored as one delta per series; the `windows` row records host, model, engine, version and how complete the window is.
+- Every window (1 s): counters and histograms are stored as one delta per series; the `windows` row records host, model, engine, version and how complete the window is.
 - Stop it with one Ctrl-C (SIGINT) or SIGTERM: it closes the open window and prints its totals.
 
 ## Layout of `runtime/collector/`
@@ -30,7 +30,7 @@ gitm-collector --gpu-source dcgm --host <label>
 | Path | Contents |
 | -- | -- |
 | `src/` | the code (see architecture.md for a file-by-file map) |
-| `data/` | `vllm_aliases.json`, `sglang_aliases.json`, `dcgm_fields.json`; shipped beside the binary |
+| `data/` | `vllm_aliases.json`, `sglang_aliases.json`, `signal_names.json`, `vllm_engine_log.json`, `sglang_engine_log.json`, `dcgm_fields.json`; shipped beside the binary |
 | `tests/` | Catch2 tests with real vLLM fixtures; database tests need a local Postgres |
 | `Dockerfile` | builds the DCGM-enabled binary and an image whose entrypoint is `gitm-collector` |
 | `CMakeLists.txt` | build; copies `data/` next to the binary; sets rpath `$ORIGIN/lib` on Linux |

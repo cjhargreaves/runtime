@@ -15,9 +15,12 @@
 #include "aggregator.h"
 #include "alias_table.h"
 #include "db.h"
+#include "engine_detect.h"
+#include "engine_log.h"
 #include "fetcher.h"
 #include "gpu_fields.h"
 #include "gpu_source.h"
+#include "log_tail.h"
 #include "self_cost.h"
 
 namespace gitm {
@@ -47,6 +50,9 @@ struct Stats {
     std::atomic<std::uint64_t> tick_overruns{0};     // ticks skipped because a tick ran long
     std::atomic<std::uint64_t> skipped_lines{0};     // malformed exposition lines
     std::atomic<std::uint64_t> gpu_read_failures{0};  // GPU polls that failed (the tick still ran)
+    std::atomic<std::uint64_t> log_read_failures{0};  // engine-log reads that failed (missing or unreadable file)
+    std::atomic<std::uint64_t> log_lines_unparsed{0};  // engine-log lines that looked like ours but did not match
+    std::atomic<std::uint64_t> log_lines_missed{0};    // gaps in a counted sequence (engine steps never seen)
     std::atomic<std::uint64_t> batches_dropped{0};   // queue full
     std::atomic<std::uint64_t> rows_written{0};
     std::atomic<std::uint64_t> write_errors{0};
@@ -63,9 +69,10 @@ struct Stats {
 class ScrapeLoop {
 public:
     using DbFactory = std::function<std::unique_ptr<Database>()>;
-    // Asks the engine for its version ("" when unknown). Runs on the scrape thread, at startup and
-    // whenever a failed scrape recovers, so a restarted server with a new version is picked up.
-    using VersionProbe = std::function<std::string()>;
+    // Asks the engine for its version ("" when unknown) and config (SGLang server args). Runs on the
+    // scrape thread, at startup and whenever a failed scrape recovers, so a restarted server with a new
+    // version or new args is picked up.
+    using VersionProbe = std::function<EngineInfo()>;
 
     // `gpu` and `gpu_fields` go together: the source is polled on every tick that the vLLM
     // scrape succeeds, and its rows join the same windows. `gpu_fields` must outlive the loop.
@@ -74,6 +81,15 @@ public:
                std::unique_ptr<GpuSource> gpu = nullptr, const FieldTable* gpu_fields = nullptr);
     // Optional; call before start().
     void set_version_probe(VersionProbe probe) { version_probe_ = std::move(probe); }
+    // Optional; call before start(). The engine's log, read on every good tick; each parsed line is a row in the
+    // open window. `lines` must outlive the loop.
+    void set_engine_log(std::unique_ptr<LogSource> source, const EngineLogTable& lines) {
+        log_ = std::move(source);
+        log_lines_ = &lines;
+    }
+    // Optional; call before start(). Stores the one-to-one signals under their engine-agnostic key. `names`
+    // must outlive the loop.
+    void set_signal_names(const SignalNames& names) { signal_names_ = &names; }
 
     ~ScrapeLoop();
 
@@ -90,6 +106,7 @@ private:
     bool enqueue(Batch batch);  // false when the queue was full and the batch was dropped
     SelfCost* self_cost_ = nullptr;  // the scrape thread's meter while it runs; enqueue puts its total on closing batches
     VersionProbe version_probe_;
+    const SignalNames* signal_names_ = nullptr;
     // Writer-thread state: the connection, the windows this process has open in the database, and
     // the closing batches that still have to reach it.
     struct WriterState;
@@ -105,6 +122,8 @@ private:
     DbFactory db_factory_;
     std::unique_ptr<GpuSource> gpu_;
     const FieldTable* gpu_fields_;
+    std::unique_ptr<LogSource> log_;
+    const EngineLogTable* log_lines_ = nullptr;
     Stats stats_;
     std::atomic<std::uint64_t> queued_rows_{0};
 
@@ -121,5 +140,8 @@ private:
     std::thread writer_;
     bool started_ = false;
 };
+
+// How many closing batches wait out a database outage: 10 minutes of windows, at least one.
+std::size_t max_pending_closing(std::chrono::milliseconds window);
 
 }  // namespace gitm

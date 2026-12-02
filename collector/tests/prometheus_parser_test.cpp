@@ -97,8 +97,9 @@ TEST_CASE("per-engine gauges stay separate series") {
 }
 
 TEST_CASE("a real vLLM scrape parses cleanly and every alias entry matches something in it") {
-    // Captured from a live vLLM 0.31.0 server (moonshotai/Kimi-K2.6, tensor parallel 8, on H200s)
-    // after a short mixed load, so counters and histograms are non-zero and every family is present.
+    // Captured from a live vLLM 0.31.0 server (moonshotai/Kimi-K2.6, tensor parallel 8, on H200s; job 810, started
+    // with the ceiling-run flags incl. --enable-mfu-metrics and --kv-cache-metrics) after a short mixed load, so
+    // counters and histograms are non-zero and every family is present.
     std::ifstream in(std::string(COLLECTOR_TEST_DIR) + "/fixtures/vllm_kimi_k26_live.txt");
     REQUIRE(in);
     std::stringstream buf;
@@ -109,6 +110,31 @@ TEST_CASE("a real vLLM scrape parses cleanly and every alias entry matches somet
     REQUIRE(parsed.samples.size() > 300);
 
     const auto table = gitm::AliasTable::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "vllm_aliases.json");
+    std::set<std::size_t> matched;
+    for (const auto& s : parsed.samples)
+        if (const auto m = table.resolve(s.name)) matched.insert(m->entry_index);
+
+    std::vector<std::string> missing;
+    for (std::size_t i = 0; i < table.entries().size(); ++i)
+        if (!matched.count(i)) missing.push_back(table.entries()[i].core_key);
+    INFO("entries with no sample in the live scrape: " << missing.size());
+    for (const auto& k : missing) INFO(k);
+    REQUIRE(missing.empty());
+}
+
+TEST_CASE("a real SGLang scrape parses cleanly and every alias entry matches something in it") {
+    // Captured from a live SGLang 0.5.23 server (moonshotai/Kimi-K2.6, TP 8, on H200s; job 809, started with
+    // --enable-metrics --enable-mfu-metrics) after a short mixed load.
+    std::ifstream in(std::string(COLLECTOR_TEST_DIR) + "/fixtures/sglang_kimi_k26_live.txt");
+    REQUIRE(in);
+    std::stringstream buf;
+    buf << in.rdbuf();
+
+    const auto parsed = parse_exposition(buf.str());
+    REQUIRE(parsed.skipped == 0);
+    REQUIRE(parsed.samples.size() > 2000);
+
+    const auto table = gitm::AliasTable::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "sglang_aliases.json");
     std::set<std::size_t> matched;
     for (const auto& s : parsed.samples)
         if (const auto m = table.resolve(s.name)) matched.insert(m->entry_index);

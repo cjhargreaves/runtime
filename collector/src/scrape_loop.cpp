@@ -77,7 +77,7 @@ bool ScrapeLoop::enqueue(Batch batch) {
 }
 
 void ScrapeLoop::scrape_thread() {
-    WindowAggregator aggregator(table_, config_.host_name, config_.window, config_.tick, gpu_fields_);
+    WindowAggregator aggregator(table_, config_.host_name, config_.window, config_.tick, gpu_fields_, signal_names_);
     std::string body;
     body.reserve(1 << 16);  // reused every tick
     std::vector<GpuReading> gpu_readings;
@@ -89,8 +89,9 @@ void ScrapeLoop::scrape_thread() {
     const auto refresh_version = [&] {
         if (!version_probe_) return;
         try {
-            auto v = version_probe_();
-            if (!v.empty()) aggregator.set_engine_version(std::move(v));
+            auto info = version_probe_();
+            if (!info.version.empty()) aggregator.set_engine_version(std::move(info.version));
+            if (!info.config.empty()) aggregator.set_engine_config(std::move(info.config));
         } catch (...) {  // the version is a label, not worth a failed tick
         }
     };
@@ -136,6 +137,34 @@ void ScrapeLoop::scrape_thread() {
         return gpu;
     };
 
+    // The engine log's new lines, parsed; empty when there is no log or nothing new. A failed read is counted
+    // and logged once per outage, and tried again on the next tick (the file may not exist yet).
+    std::optional<EngineLogParser> log_parser;
+    if (log_ && log_lines_) log_parser.emplace(*log_lines_);
+    std::vector<std::string> log_text;
+    std::vector<LogRecord> log_records;
+    bool log_failing = false;
+    const auto read_log = [&](TickCost& cost) -> const std::vector<LogRecord>& {
+        log_records.clear();
+        if (!log_parser) return log_records;
+        const auto tl = Clock::now();
+        log_text.clear();
+        if (log_->read(log_text)) {
+            if (log_failing) std::fprintf(stderr, "collector: engine log readable again\n");
+            log_failing = false;
+        } else {
+            ++stats_.log_read_failures;
+            if (!log_failing)
+                std::fprintf(stderr, "collector: engine log: %s (trying again every tick)\n", log_->last_error().c_str());
+            log_failing = true;
+        }
+        for (const auto& line : log_text) log_parser->parse(line, log_records);
+        stats_.log_lines_unparsed = log_parser->unparsed();
+        stats_.log_lines_missed = log_parser->missed();
+        cost.log_read_ms += ms_since(tl);
+        return log_records;
+    };
+
     const auto wall = [this] { return config_.wall_clock ? config_.wall_clock() : std::chrono::system_clock::now(); };
     const auto pause_threshold = config_.pause_threshold.count() > 0
                                      ? config_.pause_threshold
@@ -171,7 +200,9 @@ void ScrapeLoop::scrape_thread() {
         prev_wall = wall_now;
         TickCost cost;
         // Feeds one good tick to the aggregator and queues what it returns.
+        // The engine log is read here, on good ticks only: on a failed one its lines wait in the file.
         const auto aggregate = [&](const std::vector<Sample>& samples, const std::vector<GpuReading>* gpu) {
+            const auto& logged = read_log(cost);
             const auto ta = Clock::now();
             // The clock can step during the fetch or the GPU read; check again so that scrape
             // cannot close a window across the jump with deltas.
@@ -182,11 +213,22 @@ void ScrapeLoop::scrape_thread() {
                 prev_wall = wall_scrape;
             }
             const auto resets_before = aggregator.resets_detected();
-            auto batches = aggregator.on_scrape(samples, wall_scrape, gpu);
+            // A restart closes the old window first; the version and config are read again before the next
+            // window opens, so it is stamped with the new engine's.
+            std::vector<Batch> batches;
+            if (auto closing = aggregator.check_restart(samples, gpu)) batches.push_back(std::move(*closing));
+            const bool engine_restarted = aggregator.take_engine_restart();
+            if (engine_restarted) refresh_version();
+            for (auto& b : aggregator.on_scrape(samples, wall_scrape, gpu)) batches.push_back(std::move(b));
+            // On a restart tick the lines just read may be the old engine's last ones; they are dropped rather than
+            // counted under the new engine's window.
+            if (!engine_restarted)
+                if (auto rows = aggregator.log_rows(logged, wall_scrape)) batches.push_back(std::move(*rows));
             if (aggregator.resets_detected() != resets_before) {
                 ++stats_.counter_resets_detected;
                 std::fprintf(stderr,
-                             "collector: a counter went down (the engine or a GPU restarted); closed the open "
+                             "collector: the engine or a GPU restarted (a counter went down or its start time "
+                             "changed); closed the open "
                              "window at its last good tick, with its deltas up to it\n");
             }
             cost.merge_ms += ms_since(ta);
@@ -255,7 +297,6 @@ void ScrapeLoop::scrape_thread() {
 
     // Close the open window, using one last scrape if the endpoint still answers (with no engine, the
     // GPU read alone gives the closing deltas).
-    std::optional<Batch> closing;
     const auto last_wall = prev_wall;
     const auto last_steady = prev_steady.value_or(Clock::now());
     const std::vector<GpuReading>* final_gpu = gpu_ && gpu_->read(gpu_readings) ? &gpu_readings : nullptr;
@@ -263,20 +304,31 @@ void ScrapeLoop::scrape_thread() {
     // Stamped after the final reads, so the window's end covers what its last counters include.
     const auto now = wall();
     if (prev_steady) check_clock(last_wall, last_steady, now, Clock::now());
+    TickCost final_cost;  // not recorded: the window's cost was taken at its last tick
+    // A restart is checked before the last log records are assigned (close_final), so they never land in the
+    // old engine's window.
+    const auto& final_log = read_log(final_cost);
+    std::vector<Batch> final_batches;
     if (fetched) {
         const auto parsed = parse_exposition(body);
-        closing = aggregator.close(parsed.samples.empty() ? nullptr : &parsed.samples, now, final_gpu);
+        final_batches = aggregator.close_final(parsed.samples.empty() ? nullptr : &parsed.samples, now, final_gpu, final_log);
     } else {
-        closing = aggregator.close(nullptr, now, final_gpu);
+        final_batches = aggregator.close_final(nullptr, now, final_gpu, final_log);
     }
-    if (closing) enqueue(std::move(*closing));
+    for (auto& b : final_batches) enqueue(std::move(b));
     self_cost_ = nullptr;
 }
 
 // Closing batches that failed to write wait here, oldest first, and are retried before every new
-// batch, so an outage shorter than this many windows loses no deltas. Past it the oldest is given up
-// on; its window stays open in the database and the next sweep closes it.
-constexpr std::size_t kMaxPendingClosing = 64;
+// batch, so an outage shorter than kMaxOutage loses no deltas. The queue holds that many windows, so it
+// follows the window length. Past it the oldest is given up on; its window stays open in the database
+// and the next sweep closes it.
+constexpr std::chrono::minutes kMaxOutage{10};
+
+std::size_t max_pending_closing(std::chrono::milliseconds window) {
+    const auto n = (kMaxOutage + window - std::chrono::milliseconds(1)) / window;  // rounded up
+    return static_cast<std::size_t>(std::max<std::int64_t>(n, 1));
+}
 
 struct ScrapeLoop::WriterState {
     std::unique_ptr<Database> db;
@@ -392,7 +444,7 @@ void ScrapeLoop::keep_or_lose(Batch&& batch, WriterState& w) {
         ++w.lost[batch.window_seq];
         return;
     }
-    if (w.pending.size() >= kMaxPendingClosing) {
+    if (w.pending.size() >= max_pending_closing(config_.window)) {
         const auto seq = w.pending.front().window_seq;
         std::fprintf(stderr,
                      "collector: giving up on the closing batch of window %llu after %zu waiting; "

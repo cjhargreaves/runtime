@@ -49,7 +49,8 @@ std::string usage() {
            "\n"
            "  --mode M             default (attach to an engine, exit if none), loop (the same, and print what it\n"
            "                       attached to on stdout for the loop that started it) or gpu-only (no engine;\n"
-           "                       needs --gpu-source fake or dcgm; ignores --url and --aliases)\n"
+           "                       needs --gpu-source fake or dcgm; ignores --url, --aliases, --engine-config and\n"
+           "                       --engine-log)\n"
            "  --url URL            full metrics URL, e.g. http://localhost:8000/metrics (default: probe the two ports above)\n"
            "  --db URL             Postgres connection string (default: $GITM_PG_URL, else the local socket as the OS user:\n"
            "                       host=/var/run/postgresql dbname=gitm)\n"
@@ -57,8 +58,13 @@ std::string usage() {
            "  --aliases FILE       alias table JSON (default: the one for the detected engine, from data/ beside the binary)\n"
            "  --gpu-source S       GPU readings: none (default), fake (synthetic, for testing) or dcgm (needs a build with DCGM)\n"
            "  --gpu-fields FILE    DCGM field table JSON (default: dcgm_fields.json from data/ beside the binary)\n"
+           "  --engine-config FILE JSON object of the engine's launch args (e.g. vLLM's), stored once per engine start\n"
+           "                       in the server-args row (gen_ai.server.args); SGLang's own args from /get_server_info win on a clash\n"
+           "  --engine-log FILE    the engine's log (e.g. vllm serve ... | tee FILE), read every tick from its end; the lines\n"
+           "                       in data/<engine>_engine_log.json (vLLM: one per engine step with\n"
+           "                       --enable-logging-iteration-details) become rows\n"
            "  --dcgm-host HOST     nv-hostengine for --gpu-source dcgm, HOST or HOST:PORT (default localhost)\n"
-           "  --window-ms N        window length in milliseconds, at least one tick (default 120000)\n"
+           "  --window-ms N        window length in milliseconds, at least one tick (default 1000, or one tick if longer)\n"
            "  --window-s N         the same, in seconds; pass one of the two\n"
            "  --tick-ms N          scrape interval in milliseconds (default 1000)\n"
            "  --timeout-ms N       per-scrape timeout (default: 4 x tick, at most 10000)\n"
@@ -112,6 +118,8 @@ std::optional<Options> parse_options(const std::vector<std::string>& args, const
         }
         else if (flag == "--gpu-fields") o.gpu_fields_path = value;
         else if (flag == "--dcgm-host") o.dcgm_host = value;
+        else if (flag == "--engine-config") o.engine_config_path = value;
+        else if (flag == "--engine-log") o.engine_log_path = value;
         else if (flag == "--gpu-source") {
 #ifdef GITM_WITH_DCGM
             if (value != "none" && value != "fake" && value != "dcgm") {
@@ -171,9 +179,15 @@ std::optional<Options> parse_options(const std::vector<std::string>& args, const
         // There is no engine to read, so these have nothing to say.
         if (!o.url.empty()) o.ignored.push_back("--url");
         if (aliases_given) o.ignored.push_back("--aliases");
+        if (!o.engine_config_path.empty()) o.ignored.push_back("--engine-config");
+        if (!o.engine_log_path.empty()) o.ignored.push_back("--engine-log");
+        o.engine_config_path.clear();
+        o.engine_log_path.clear();
         o.url.clear();
         o.aliases_path.clear();
     }
+    // A slower tick with no window flag gets a window of one tick instead of the 1 s default being too short.
+    if (window_flag.empty()) o.window = std::max(o.window, o.tick);
     if (o.window < o.tick) {
         error = "the window must be at least one tick (--tick-ms)";
         return std::nullopt;

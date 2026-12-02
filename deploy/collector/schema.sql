@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS windows (
     self_tick_ms_max         double precision,
     self_prom_scrape_ms_mean double precision,
     self_gpu_poll_ms_mean    double precision,
+    self_log_read_ms_mean    double precision,
     self_merge_ms_mean       double precision,
     self_emit_ms_mean        double precision,
     self_backlog_rows_max    bigint,
@@ -92,6 +93,7 @@ ALTER TABLE windows
     ADD COLUMN IF NOT EXISTS self_tick_ms_max double precision,
     ADD COLUMN IF NOT EXISTS self_prom_scrape_ms_mean double precision,
     ADD COLUMN IF NOT EXISTS self_gpu_poll_ms_mean double precision,
+    ADD COLUMN IF NOT EXISTS self_log_read_ms_mean double precision,
     ADD COLUMN IF NOT EXISTS self_merge_ms_mean double precision,
     ADD COLUMN IF NOT EXISTS self_emit_ms_mean double precision,
     ADD COLUMN IF NOT EXISTS self_backlog_rows_max bigint;

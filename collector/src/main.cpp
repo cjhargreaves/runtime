@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <thread>
 
@@ -12,14 +13,17 @@
 #include "alias_table.h"
 #include "db.h"
 #include "engine_detect.h"
+#include "engine_log.h"
 #include "fetcher.h"
 #include "gpu_fields.h"
 #include "gpu_source.h"
+#include "log_tail.h"
 #ifdef GITM_WITH_DCGM
 #include "dcgm_gpu_source.h"
 #endif
 #include "options.h"
 #include "scrape_loop.h"
+#include "signal_names.h"
 
 namespace {
 
@@ -35,12 +39,14 @@ std::string local_host_name() {
 void print_stats(const char* label, const gitm::Stats& s) {
     std::fprintf(stderr,
                  "collector: %s ticks=%llu scrape_failures=%llu tick_overruns=%llu skipped_lines=%llu "
-                 "batches_dropped=%llu rows_written=%llu write_errors=%llu gpu_read_failures=%llu last_tick_us=%llu "
-                 "max_tick_us=%llu\n",
+                 "batches_dropped=%llu rows_written=%llu write_errors=%llu gpu_read_failures=%llu log_read_failures=%llu "
+                 "log_lines_unparsed=%llu log_lines_missed=%llu last_tick_us=%llu max_tick_us=%llu\n",
                  label, static_cast<unsigned long long>(s.ticks), static_cast<unsigned long long>(s.scrape_failures),
                  static_cast<unsigned long long>(s.tick_overruns), static_cast<unsigned long long>(s.skipped_lines),
                  static_cast<unsigned long long>(s.batches_dropped), static_cast<unsigned long long>(s.rows_written),
                  static_cast<unsigned long long>(s.write_errors), static_cast<unsigned long long>(s.gpu_read_failures),
+                 static_cast<unsigned long long>(s.log_read_failures), static_cast<unsigned long long>(s.log_lines_unparsed),
+                 static_cast<unsigned long long>(s.log_lines_missed),
                  static_cast<unsigned long long>(s.last_tick_us),
                  static_cast<unsigned long long>(s.max_tick_us));
 }
@@ -85,6 +91,8 @@ int main(int argc, char** argv) {
     // A dead remote host should not be written off early, so the probe waits the larger of 4 ticks and 10 s.
     std::optional<gitm::Attachment> attachment;
     gitm::AliasTable table = gitm::AliasTable::none();
+    std::optional<gitm::EngineLogTable> log_lines;  // the engine-log lines to read, with --engine-log
+    std::optional<gitm::SignalNames> signal_names;  // engine-agnostic keys for the one-to-one signals
     if (!gpu_only) {
         const auto probe_timeout = std::max(options->tick * 4, std::chrono::milliseconds(10000));
         std::string attach_error;
@@ -117,6 +125,49 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "gitm-collector: %s is the '%s' alias table but the endpoint serves %s metrics\n",
                          aliases_path.c_str(), table.engine().c_str(), gitm::engine_name(attachment->engine));
             return 2;
+        }
+
+        // The engine's log table, with --engine-log only: the signal names' log sides are checked against it
+        // then, and not at all without it, since no log rows are stored.
+        if (!options->engine_log_path.empty()) {
+            const auto lines_path = gitm::default_data_file(table.engine() + "_engine_log.json");
+            if (!std::filesystem::exists(lines_path)) {
+                std::fprintf(stderr, "gitm-collector: ignoring --engine-log: no %s engine-log lines (%s)\n",
+                             table.engine().c_str(), lines_path.c_str());
+            } else {
+                try {
+                    log_lines = gitm::EngineLogTable::load(lines_path);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "gitm-collector: %s\n", e.what());
+                    return 1;
+                }
+                std::fprintf(stderr, "gitm-collector: engine log: reading %s (%zu line kinds from %s)%s\n",
+                             options->engine_log_path.c_str(), log_lines->lines().size(), lines_path.c_str(),
+                             std::filesystem::exists(options->engine_log_path) ? "" : "; not there yet, trying every tick");
+            }
+        }
+
+        const auto names_path = gitm::default_data_file("signal_names.json");
+        if (!std::filesystem::exists(names_path)) {
+            std::fprintf(stderr, "gitm-collector: no %s: every signal is stored under its %s key, and no server args (no allowlist)\n", names_path.c_str(),
+                         table.engine().c_str());
+        } else {
+            const gitm::EngineLogTable* log_ptr = log_lines ? &*log_lines : nullptr;
+            try {
+                signal_names = gitm::SignalNames::load(names_path, table, log_ptr);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "gitm-collector: %s\n", e.what());
+                return 1;
+            }
+            // Every engine key that can be stored needs a name: none may reach the store under the engine's own.
+            if (const auto missing = signal_names->unnamed(table, log_ptr); !missing.empty()) {
+                std::string list;
+                for (const auto& k : missing) list += (list.empty() ? "" : ", ") + k;
+                std::fprintf(stderr, "gitm-collector: %s: no shared name for %s\n", names_path.c_str(), list.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "gitm-collector: signal names: %zu %s signals stored under engine-agnostic keys\n",
+                         signal_names->size(), table.engine().c_str());
         }
     }
 
@@ -168,6 +219,8 @@ int main(int argc, char** argv) {
     gitm::ScrapeLoop loop(config, table, std::move(fetcher),
                           [db_url] { return std::make_unique<gitm::Database>(db_url); }, std::move(gpu),
                           gpu_fields ? &*gpu_fields : nullptr);
+    if (log_lines) loop.set_engine_log(std::make_unique<gitm::LogTail>(options->engine_log_path), *log_lines);
+    if (signal_names) loop.set_signal_names(*signal_names);
 
     if (gpu_only) {
         std::fprintf(stderr, "gitm-collector: mode gpu-only: reading GPUs every %lld ms, %lld ms windows, host %s\n",
@@ -178,15 +231,39 @@ int main(int argc, char** argv) {
         // The version comes from an endpoint next to /metrics on the same server (which one depends on the engine).
         // Probe once now and print what each endpoint said, so a new engine build's reply shape is visible.
         std::string note;
-        const auto version = gitm::probe_version(attachment->engine, options->url, options->fetch_timeout, note);
+        const auto version = gitm::probe_version(attachment->engine, options->url, options->fetch_timeout, note).version;
         std::fprintf(stderr, "gitm-collector: engine version %s; endpoints tried:\n%s",
                      version.empty() ? "unknown" : version.c_str(), note.c_str());
+        std::map<std::string, std::string> launch_config;
+        if (!options->engine_config_path.empty()) {
+            try {
+                launch_config = gitm::read_engine_config(options->engine_config_path);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "gitm-collector: %s\n", e.what());
+                return 1;
+            }
+            std::fprintf(stderr, "gitm-collector: engine config: %zu args from %s\n", launch_config.size(),
+                         options->engine_config_path.c_str());
+        }
         const auto engine = attachment->engine;
         const auto url = options->url;
         const auto timeout = options->fetch_timeout;
-        loop.set_version_probe([engine, url, timeout]() -> std::string {
+        // The file is read again on every probe (startup, a recovered scrape, an engine restart), so a launcher
+        // that rewrites it before restarting the engine has its new values stored; an unreadable file keeps the
+        // last good copy.
+        const auto config_path = options->engine_config_path;
+        loop.set_version_probe([engine, url, timeout, config_path, launch_config]() mutable -> gitm::EngineInfo {
             std::string ignored;
-            return gitm::probe_version(engine, url, timeout, ignored);
+            auto info = gitm::probe_version(engine, url, timeout, ignored);
+            if (!config_path.empty()) {
+                try {
+                    launch_config = gitm::read_engine_config(config_path);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "gitm-collector: %s; keeping the last good copy\n", e.what());
+                }
+            }
+            info.config.insert(launch_config.begin(), launch_config.end());  // the engine's own answer wins
+            return info;
         });
 
         std::fprintf(stderr, "gitm-collector: mode %s: scraping %s every %lld ms, %lld ms windows, host %s\n",

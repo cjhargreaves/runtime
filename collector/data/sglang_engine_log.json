@@ -1,0 +1,28 @@
+{
+  "engine": "sglang",
+  "note": "Lines read from SGLang's log with --engine-log. Formats checked on SGLang 0.5.23 (jobs 420, 468). Only TP0 logs them. A prefill batch is logged every time; a decode batch every --decode-log-interval steps (default 40), so start SGLang with --decode-log-interval 1 for every step. Neither line has a step time or a step index. With --log-requests --log-requests-level 0 --log-requests-format json (checked on job 809), each finished request is an sglang.request row (value = e2e latency, s); SGLang's own health-check requests (rid HEALTH_CHECK_*) are skipped, so that line is not counted when unmatched.",
+  "lines": [
+    {"name": "prefill_batch", "contains": "Prefill batch", "count_unmatched": true,
+     "regex": "(TP\\d+)\\] Prefill batch, #new-seq: (\\d+), #new-token: (\\d+), #cached-token: (\\d+), token usage: ([\\d.]+), #running-req: (\\d+), #queue-req: (\\d+), #pending-token: (\\d+), cuda graph: (\\w+), input throughput \\(token/s\\): ([\\d.]+)",
+     "fields": ["rank", "new_seq", "new_token", "cached_token", "token_usage", "running_req", "queue_req", "pending_token", "cuda_graph", "input_throughput"],
+     "rows": [
+       {"key": "sglang.step.prefill", "value": null,
+        "attributes": ["rank", "new_seq", "new_token", "cached_token", "token_usage", "running_req", "queue_req", "pending_token", "cuda_graph", "input_throughput"]}
+     ]},
+    {"name": "decode_batch", "contains": "Decode batch", "count_unmatched": true,
+     "regex": "(TP\\d+)\\] Decode batch, #running-req: (\\d+), #token: (\\d+), token usage: ([\\d.]+), cuda graph: (\\w+), gen throughput \\(token/s\\): ([\\d.]+), #queue-req: (\\d+)",
+     "fields": ["rank", "running_req", "token", "token_usage", "cuda_graph", "gen_throughput", "queue_req"],
+     "derive": [{"name": "decode_tokens", "from": "running_req", "scale": 1}],
+     "rows": [
+       {"key": "sglang.step.decode", "value": null,
+        "attributes": ["rank", "running_req", "decode_tokens", "token", "token_usage", "cuda_graph", "gen_throughput", "queue_req"]}
+     ]},
+    {"name": "request_finished", "contains": "\"event\": \"request.finished\"",
+     "regex": "\"meta_info\": \\{\"id\": \"((?!HEALTH_CHECK)[^\"]+)\", \"finish_reason\": \\{\"type\": \"(\\w+)\"[^}]*\\}, \"prompt_tokens\": (\\d+), [^}]*?\"num_retractions\": (\\d+), [^}]*?\"forward_entry_time\": ([^,]+), \"prefill_finished_time\": ([^,]+), \"queue_time\": ([^,]+), [^}]*?\"completion_tokens\": (\\d+), \"cached_tokens\": (\\d+), .*?\"e2e_latency\": ([^,]+), \"request_received_ts\": ([^,]+), \"first_token_latency\": ([^,]+), [^}]*?\"request_finished_ts\": ([^,]+),",
+     "fields": ["rid", "finish_reason", "prompt_tokens", "num_retractions", "forward_entry_time", "prefill_finished_time", "queue_time", "completion_tokens", "cached_tokens", "e2e_latency", "request_received_ts", "first_token_latency", "request_finished_ts"], "derive": [{"name": "prefill_time", "from": "prefill_finished_time", "minus": "forward_entry_time"}, {"name": "decode_time", "from": "request_finished_ts", "minus": "prefill_finished_time"}, {"name": "inference_time", "from": "request_finished_ts", "minus": "forward_entry_time"}],
+     "rows": [
+       {"key": "sglang.request", "value": "e2e_latency",
+        "attributes": ["rid", "finish_reason", "prompt_tokens", "completion_tokens", "cached_tokens", "num_retractions", "queue_time", "first_token_latency", "request_received_ts", "prefill_time", "decode_time", "inference_time"]}
+     ]}
+  ]
+}

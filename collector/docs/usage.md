@@ -39,7 +39,7 @@ Everything else is found by default. Prerequisites: the schema is applied (`../d
 
 | Flag | Default | Meaning |
 | -- | -- | -- |
-| `--mode M` | `default` | `default`: attach to an engine, exit 2 if none. `loop`: the same, and once attached print one JSON line on stdout (`host_name`, `engine`, `metrics_url`) for the loop that started it. `gpu-only`: no engine, GPU readings only; needs `--gpu-source fake` or `dcgm`; ignores `--url` and `--aliases`, with a note on stderr |
+| `--mode M` | `default` | `default`: attach to an engine, exit 2 if none. `loop`: the same, and once attached print one JSON line on stdout (`host_name`, `engine`, `metrics_url`) for the loop that started it. `gpu-only`: no engine, GPU readings only; needs `--gpu-source fake` or `dcgm`; ignores `--url`, `--aliases`, `--engine-config` and `--engine-log`, with a note on stderr |
 | `--url URL` | probe `http://localhost:8000/metrics` then `http://localhost:30000/metrics` | full metrics URL. Needed when the engine is elsewhere or hidden behind a proxy that does not forward `/metrics` |
 | `--db CONNINFO` | `$GITM_PG_URL`, else `host=/var/run/postgresql dbname=gitm` | libpq connection string or URL |
 | `--host NAME` | the machine's name | `host_name` stored on every row; use it to tell runs or engines apart |
@@ -47,8 +47,10 @@ Everything else is found by default. Prerequisites: the schema is applied (`../d
 | `--gpu-source S` | `none` | `none`, `fake` (8 synthetic GPUs, for testing) or `dcgm` (needs a DCGM build) |
 | `--gpu-fields FILE` | `data/dcgm_fields.json` beside the binary | DCGM field table override |
 | `--dcgm-host HOST[:PORT]` | `localhost` | nv-hostengine to connect to (`dcgm` only) |
-| `--window-ms N` | 120000 | window length in milliseconds; at least one tick. Below 1000 gives counters and histograms sub-second deltas |
-| `--window-s N` | 120 | the same, in seconds; pass one of the two |
+| `--engine-config FILE` | none | JSON object of the engine's launch args (vLLM has no endpoint for them), e.g. `{"vllm.parallel.tensor_parallel_size":8,"vllm.scheduler.max_num_seqs":256,"gitm.calibration_run_id":"..."}`, only the settings on `signal_names.json`'s `allowed_args` are stored, once per engine start, in the `gen_ai.server.args` row (`vllm.` prefix dropped; nothing without `signal_names.json`); nested values kept as JSON text; read again at each version probe (startup, a recovered scrape, an engine restart); a bad file at startup exits 1, later the last good copy is kept; ignored in `gpu-only`. Without it vLLM's row has only the cache settings from `cache_config_info` (see windows-and-rows.md, vLLM server-args gap) |
+| `--engine-log FILE` | none | the engine's log, followed from its end on every good tick; the lines in `data/<engine>_engine_log.json` become rows (see data-tables.md). A missing file is retried every tick; ignored in `gpu-only` and for an engine with no line table. SGLang needs `--decode-log-interval 1` to log every decode step |
+| `--window-ms N` | 1000 | window length in milliseconds; at least one tick (with no window flag, a `--tick-ms` over 1000 sets the window to one tick). Below 1000 gives counters and histograms sub-second deltas |
+| `--window-s N` | 1 | the same, in seconds; pass one of the two |
 | `--tick-ms N` | 1000 | scrape period |
 | `--timeout-ms N` | 4 x tick, at most 10000 | per-scrape timeout (connect and transfer) |
 | `--max-queue N` | 1024 | batches the writer may have waiting before gauge batches are dropped |
@@ -81,7 +83,7 @@ Everything goes to stderr, so redirect it for a file:
 gitm-collector --gpu-source dcgm --host my-node > collector.log 2>&1
 ```
 
-What appears: startup lines (`found <engine> metrics at <url>`, `using DCGM: N GPUs, M NVLink entities`, the engine version probe, `scraping ...`), a `collector: stats ...` line every 60 s, one-off event lines (scrape failed/recovered, counter reset, clock step, write failed, stale windows closed), and at exit `collector: final ...`. The collector's own cost is not logged: it is on each closed window's row. The field meanings are in database-and-operations.md.
+What appears: startup lines (`found <engine> metrics at <url>`, `using DCGM: N GPUs, M NVLink entities`, the engine version probe, `scraping ...`), a `collector: stats ...` line every 60 s, one-off event lines (scrape failed/recovered, engine log unreadable/readable again, counter reset, clock step, write failed, stale windows closed), and at exit `collector: final ...`. The collector's own cost is not logged: it is on each closed window's row. The field meanings are in database-and-operations.md.
 
 ## Examples
 

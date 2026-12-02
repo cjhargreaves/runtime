@@ -34,6 +34,7 @@ FieldTable FieldTable::load(const std::filesystem::path& file) {
             if (spec.every < 1) throw std::runtime_error("gpu fields: 'every' must be at least 1");
         }
         if (f.contains("attributes")) spec.attributes = f.at("attributes").get<std::map<std::string, std::string>>();
+        if (f.contains("scale")) spec.scale = f.at("scale").get<double>();
         if (f.contains("meaning")) spec.meaning = f.at("meaning").get<std::string>();
         if (!seen.insert(spec.id).second)
             throw std::runtime_error("gpu fields: id " + std::to_string(spec.id) + " listed twice");

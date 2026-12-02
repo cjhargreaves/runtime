@@ -18,7 +18,7 @@ MetricRow GpuRowBuilder::make_row(const FieldSpec& spec, const GpuReading& r, do
     row.key = spec.core_key;
     row.device_id = r.device;
     row.link_id = r.link;
-    row.value = value;
+    row.value = value * spec.scale;
     row.attributes = spec.attributes;
     return row;
 }

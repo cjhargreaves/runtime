@@ -22,6 +22,7 @@ struct FieldSpec {
     GpuEntity entity = GpuEntity::Gpu;
     int every = 1;  // a gauge is stored on every Nth tick (1 = every tick); ignored for counters
     std::map<std::string, std::string> attributes;  // fixed attributes added to every row of this field
+    double scale = 1;  // multiplies every stored value (gauge or delta), e.g. DCGM's percent to OTel's fraction
     std::string meaning;
 };
 

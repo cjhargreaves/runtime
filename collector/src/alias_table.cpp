@@ -7,18 +7,15 @@
 
 namespace gitm {
 
-namespace {
-
 Shape parse_shape(const std::string& s) {
     if (s == "gauge") return Shape::Gauge;
     if (s == "counter") return Shape::Counter;
     if (s == "histogram") return Shape::Histogram;
     if (s == "histogram_sum_count") return Shape::HistogramSumCount;
     if (s == "info") return Shape::Info;
+    if (s == "gauge_on_change") return Shape::GaugeOnChange;
     throw std::runtime_error("alias table: unknown shape '" + s + "'");
 }
-
-}  // namespace
 
 AliasTable AliasTable::load(const std::filesystem::path& file) {
     std::ifstream in(file);
@@ -34,6 +31,10 @@ AliasTable AliasTable::load(const std::filesystem::path& file) {
         entry.core_key = e.at("core_key").get<std::string>();
         entry.shape = parse_shape(e.at("shape").get<std::string>());
         entry.cadence = e.at("cadence").get<std::string>();
+        entry.unprefixed = e.value("unprefixed", false);
+        // An unprefixed entry names a family the engine exposes without its prefix (process_*, http_*).
+        const std::vector<std::string> no_prefix{""};
+        const auto& entry_prefixes = entry.unprefixed ? no_prefix : prefixes;
         const std::size_t index = table.entries_.size();
 
         auto add = [&](const std::string& full, Component component,
@@ -49,7 +50,7 @@ AliasTable AliasTable::load(const std::filesystem::path& file) {
                 attributes = sp.at("attributes").get<std::map<std::string, std::string>>();
             entry.spellings.push_back(name);
 
-            for (const auto& prefix : prefixes) {
+            for (const auto& prefix : entry_prefixes) {
                 const std::string base = prefix + name;
                 if (entry.shape == Shape::Histogram || entry.shape == Shape::HistogramSumCount) {
                     // vLLM exposes buckets for both. A sum/count-only entry still

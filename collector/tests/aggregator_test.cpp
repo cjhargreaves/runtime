@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
 #include <sstream>
 
 #include "aggregator.h"
@@ -22,7 +23,7 @@ AliasTable table() {
 struct V {
     double prompt = 100, stop = 10;
     double b01 = 1, binf = 10, tsum = 5, tcount = 10;
-    double e2e_sum = 20, e2e_count = 10;
+    double prefill_sum = 20, prefill_count = 10;
     double kv0 = 0.4, kv1 = 0.3;
 };
 
@@ -37,9 +38,9 @@ std::string text(const V& v) {
       << "vllm:time_to_first_token_seconds_bucket{engine=\"0\",le=\"+Inf\",model_name=\"m\"} " << v.binf << "\n"
       << "vllm:time_to_first_token_seconds_sum{engine=\"0\",model_name=\"m\"} " << v.tsum << "\n"
       << "vllm:time_to_first_token_seconds_count{engine=\"0\",model_name=\"m\"} " << v.tcount << "\n"
-      << "vllm:e2e_request_latency_seconds_bucket{engine=\"0\",le=\"+Inf\",model_name=\"m\"} " << v.e2e_count << "\n"
-      << "vllm:e2e_request_latency_seconds_sum{engine=\"0\",model_name=\"m\"} " << v.e2e_sum << "\n"
-      << "vllm:e2e_request_latency_seconds_count{engine=\"0\",model_name=\"m\"} " << v.e2e_count << "\n"
+      << "vllm:request_prefill_time_seconds_bucket{engine=\"0\",le=\"+Inf\",model_name=\"m\"} " << v.prefill_count << "\n"
+      << "vllm:request_prefill_time_seconds_sum{engine=\"0\",model_name=\"m\"} " << v.prefill_sum << "\n"
+      << "vllm:request_prefill_time_seconds_count{engine=\"0\",model_name=\"m\"} " << v.prefill_count << "\n"
       << "vllm:cache_config_info{block_size=\"16\",engine=\"0\"} 1\n"
       << "vllm:mm_cache_hits_total{engine=\"0\",model_name=\"m\"} 5\n"
       << "python_gc_objects_collected_total{generation=\"0\"} 4821\n";
@@ -102,8 +103,8 @@ TEST_CASE("the boundary scrape closes the window with deltas and opens the next"
     later.binf = 25;
     later.tsum = 12.5;
     later.tcount = 25;
-    later.e2e_sum = 61;
-    later.e2e_count = 30;
+    later.prefill_sum = 61;
+    later.prefill_count = 30;
     const auto batches = agg.on_scrape(scrape(later), t0 + 121s);
 
     REQUIRE(batches.size() == 2);
@@ -137,11 +138,11 @@ TEST_CASE("the boundary scrape closes the window with deltas and opens the next"
     REQUIRE(sum_row->sample_count == 15);
 
     // Sum/count-only histograms keep sum and count and drop the bucket lines.
-    const auto e2e = rows_for(close, "vllm.e2e_request_latency");
-    REQUIRE(e2e.size() == 1);
-    REQUIRE(e2e[0]->value == 41);
-    REQUIRE(e2e[0]->sample_count == 20);
-    REQUIRE(e2e[0]->attributes.count("le") == 0);
+    const auto prefill = rows_for(close, "vllm.request_prefill_time");
+    REQUIRE(prefill.size() == 1);
+    REQUIRE(prefill[0]->value == 41);
+    REQUIRE(prefill[0]->sample_count == 20);
+    REQUIRE(prefill[0]->attributes.count("le") == 0);
 
     // Unmapped names are recorded once, at first sight, never in a closing batch.
     for (const auto& r : close.rows) REQUIRE(r.key.rfind("vllm.unmapped.", 0) != 0);
@@ -153,6 +154,17 @@ TEST_CASE("the boundary scrape closes the window with deltas and opens the next"
     REQUIRE(next.window_start == t0 + 121s);
     REQUIRE_FALSE(next.closed_at.has_value());
     REQUIRE(rows_for(next, "vllm.kv_cache_usage_perc").size() == 2);
+}
+
+TEST_CASE("a boundary scrape a few ms early still closes the window, so 1 s windows stay 1 s") {
+    const auto t = table();
+    WindowAggregator agg(t, "host", 1s, 1s);
+    agg.on_scrape(scrape({}), t0 + 5ms);
+    const auto early = agg.on_scrape(scrape({}), t0 + 1001ms);  // 996 ms after the open
+    REQUIRE(early.size() == 2);
+    REQUIRE(early[0].closed_at.has_value());
+    REQUIRE(early[0].coverage->ticks_expected == 1);
+    REQUIRE(early[1].window_seq == 2);
 }
 
 TEST_CASE("the next window's deltas are measured from the boundary scrape") {
@@ -271,6 +283,146 @@ TEST_CASE("an info series is emitted once, not every scrape") {
     REQUIRE(rows_for(first[0], "vllm.cache_config_info").size() == 1);
     REQUIRE(rows_for(first[0], "vllm.cache_config_info")[0]->attributes.at("block_size") == "16");
     REQUIRE(rows_for(second[0], "vllm.cache_config_info").empty());
+}
+
+TEST_CASE("a gauge_on_change series is stored when first seen and when its value changes") {
+    const auto t = table();
+    WindowAggregator agg(t, "host", 120s);
+    const auto page = [](double start, double cpu) {
+        return gitm::parse_exposition("process_start_time_seconds " + std::to_string(start) + "\n" +
+                                      "process_cpu_seconds_total " + std::to_string(cpu) + "\n")
+            .samples;
+    };
+    const auto first = agg.on_scrape(page(1000, 5), t0);
+    const auto same = agg.on_scrape(page(1000, 6), t0 + 1s);
+    const auto restarted = agg.on_scrape(page(2000, 1), t0 + 2s);  // a new engine process
+    const auto after = agg.on_scrape(page(2000, 2), t0 + 3s);
+
+    // A scrape with no gauge rows returns no batch, so look through whatever came back.
+    const auto starts = [](const std::vector<gitm::Batch>& bs) {
+        std::vector<const MetricRow*> out;
+        for (const auto& b : bs)
+            for (const auto* r : rows_for(b, "vllm.process_start_time")) out.push_back(r);
+        return out;
+    };
+    REQUIRE(starts(first).size() == 1);
+    REQUIRE(starts(first)[0]->value == 1000);
+    REQUIRE(starts(same).empty());
+    REQUIRE(starts(restarted).size() == 1);
+    REQUIRE(starts(restarted)[0]->value == 2000);
+    REQUIRE(starts(after).empty());
+    // The unprefixed counter is not a gauge row; it is a delta at window close.
+    for (const auto& b : first) REQUIRE(rows_for(b, "vllm.process_cpu_seconds").empty());
+}
+
+TEST_CASE("an engine restart is flagged once: by a changed start time or by a counter going down") {
+    const auto t = table();
+    WindowAggregator agg(t, "host", 120s);
+    const auto page = [](int start, int prompt) {
+        return gitm::parse_exposition("process_start_time_seconds " + std::to_string(start) + "\n" +
+                                      "vllm:prompt_tokens_total{engine=\"0\"} " + std::to_string(prompt) + "\n")
+            .samples;
+    };
+    agg.on_scrape(page(1000, 10), t0);
+    REQUIRE_FALSE(agg.take_engine_restart());  // first sight is not a restart
+    agg.on_scrape(page(1000, 20), t0 + 1s);
+    REQUIRE_FALSE(agg.take_engine_restart());
+    agg.on_scrape(page(2000, 30), t0 + 2s);  // new start time, counters still rising
+    REQUIRE(agg.take_engine_restart());
+    REQUIRE_FALSE(agg.take_engine_restart());  // taken once
+    agg.on_scrape(page(2000, 5), t0 + 3s);  // a counter went down
+    REQUIRE(agg.take_engine_restart());
+}
+
+TEST_CASE("a restart whose counters caught up is caught by the start time: no delta spans two engines") {
+    const auto t = table();
+    WindowAggregator agg(t, "host", 120s);
+    const auto page = [](int start, int prompt) {
+        return gitm::parse_exposition("process_start_time_seconds " + std::to_string(start) + "\n" +
+                                      "vllm:prompt_tokens_total{engine=\"0\"} " + std::to_string(prompt) + "\n")
+            .samples;
+    };
+    agg.on_scrape(page(1000, 100), t0);
+    agg.on_scrape(page(1000, 130), t0 + 1s);
+    // The new engine has already counted past the old one's 130: no counter went down.
+    const auto restart = agg.check_restart(page(2000, 500), nullptr);
+    REQUIRE(restart);
+    REQUIRE(restart->closed_at == t0 + 2s);  // one tick after the last good scrape
+    const auto old = rows_for(*restart, "gen_ai.client.token.usage");
+    REQUIRE(old.size() == 1);
+    REQUIRE(old[0]->value == 30);  // 130 - 100, the old engine only (not 500 - 100)
+    REQUIRE(agg.take_engine_restart());
+    REQUIRE(agg.resets_detected() == 1);
+    REQUIRE_FALSE(agg.check_restart(page(2000, 500), nullptr));  // the same scrape again finds nothing
+
+    // The loop refreshes the version in between: the next window carries the new engine's.
+    agg.set_engine_version("0.32.0");
+    const auto next = agg.on_scrape(page(2000, 500), t0 + 3s);
+    REQUIRE(next.back().source->engine_version == "0.32.0");
+    const auto final_page = page(2000, 520);
+    const auto closing = agg.close(&final_page, t0 + 30s);
+    REQUIRE(rows_for(*closing, "gen_ai.client.token.usage")[0]->value == 20);  // the new window starts at 500
+}
+
+TEST_CASE("at shutdown a restart is checked before the last log records are assigned") {
+    const auto t = table();
+    const auto page = [](int start, int prompt) {
+        return gitm::parse_exposition("process_start_time_seconds " + std::to_string(start) + "\n" +
+                                      "vllm:prompt_tokens_total{engine=\"0\"} " + std::to_string(prompt) + "\n")
+            .samples;
+    };
+    const std::vector<gitm::LogRecord> log = {{"vllm.step.decode", 8.1, {{"iteration", "0"}}}};
+    {
+        WindowAggregator agg(t, "host", 120s);
+        agg.on_scrape(page(1000, 100), t0);
+        const auto restarted = page(2000, 5);
+        const auto out = agg.close_final(&restarted, t0 + 10s, nullptr, log);
+        REQUIRE(out.size() == 1);  // the old window, closed at its last good scrape; the new engine's lines dropped
+        REQUIRE(out[0].closed_at == t0 + 1s);
+        REQUIRE(rows_for(out[0], "vllm.step.decode").empty());
+    }
+    {
+        WindowAggregator agg(t, "host", 120s);
+        agg.on_scrape(page(1000, 100), t0);
+        const auto same = page(1000, 110);
+        const auto out = agg.close_final(&same, t0 + 10s, nullptr, log);
+        REQUIRE(out.size() == 1);  // one batch: the log rows ride with the closing deltas, so a retry counts them together
+        REQUIRE(out[0].closed_at == t0 + 10s);
+        REQUIRE(rows_for(out[0], "vllm.step.decode").size() == 1);
+        REQUIRE(rows_for(out[0], "vllm.prompt_tokens").size() + rows_for(out[0], "gen_ai.client.token.usage").size() >= 1);
+    }
+}
+
+TEST_CASE("gauge_on_change keeps one value per label set") {
+    const auto t = gitm::AliasTable::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "sglang_aliases.json");
+    WindowAggregator agg(t, "host", 120s);
+    const std::string page = "sglang:graph_memory_usage_gb{phase=\"decode\",tp_rank=\"0\"} 3.1\n"
+                             "sglang:graph_memory_usage_gb{phase=\"decode\",tp_rank=\"1\"} 3.1\n";
+    const auto first = agg.on_scrape(gitm::parse_exposition(page).samples, t0);
+    const auto second = agg.on_scrape(gitm::parse_exposition(page).samples, t0 + 1s);
+    REQUIRE(first.size() == 1);
+    REQUIRE(rows_for(first[0], "sglang.graph_memory_gb").size() == 2);
+    REQUIRE(second.empty());  // nothing changed, so no gauge batch at all
+}
+
+TEST_CASE("sglang uncached prompt tokens are stored as a sum/count delta, with no bucket rows") {
+    const auto t = gitm::AliasTable::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "sglang_aliases.json");
+    WindowAggregator agg(t, "host", 120s);
+    const auto page = [](int sum, int count) {
+        const std::string n = "sglang:uncached_prompt_tokens_histogram";
+        return gitm::parse_exposition(n + "_bucket{le=\"100.0\"} " + std::to_string(count) + "\n" + n +
+                                      "_bucket{le=\"+Inf\"} " + std::to_string(count) + "\n" + n + "_sum " +
+                                      std::to_string(sum) + "\n" + n + "_count " + std::to_string(count) + "\n")
+            .samples;
+    };
+    agg.on_scrape(page(1000, 10), t0);
+    const auto final_samples = page(1600, 14);
+    const auto closed = agg.close(&final_samples, t0 + 1s);
+    REQUIRE(closed.has_value());
+    const auto rows = rows_for(*closed, "sglang.uncached_prompt_tokens");
+    REQUIRE(rows.size() == 1);
+    REQUIRE(rows[0]->value == 600);
+    REQUIRE(rows[0]->sample_count == 4);
 }
 
 TEST_CASE("close ends the open window, with or without a final scrape") {
@@ -484,6 +636,19 @@ TEST_CASE("an unmapped vllm family is recorded once per start, at first sight") 
         for (const auto& r : b.rows) REQUIRE(r.key.rfind("vllm.unmapped.", 0) != 0);
 }
 
+TEST_CASE("an unmapped sglang name is recorded once per start as sglang.unmapped.<name>") {
+    const auto t = gitm::AliasTable::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "sglang_aliases.json");
+    WindowAggregator agg(t, "host", 3s, 1s);
+    const auto page = gitm::parse_exposition("sglang:brand_new_metric{tp_rank=\"0\"} 7\nsglang:brand_new_metric_created 1\nprocess_cpu_seconds_total 3\n").samples;
+    const auto first = agg.on_scrape(page, t0);
+    const auto row = rows_for(first[0], "sglang.unmapped.brand_new_metric");
+    REQUIRE(row.size() == 1);
+    REQUIRE(row[0]->value == 7);
+    REQUIRE(row[0]->attributes.at("tp_rank") == "0");
+    REQUIRE(rows_for(first[0], "sglang.unmapped.brand_new_metric_created").empty());
+    for (const auto& b : agg.on_scrape(page, t0 + 1s)) REQUIRE(rows_for(b, "sglang.unmapped.brand_new_metric").empty());
+}
+
 TEST_CASE("created lines and non-vllm lines are never recorded") {
     const auto t = table();
     WindowAggregator agg(t, "host", 3s, 1s);
@@ -507,4 +672,39 @@ TEST_CASE("a family that first appears in a later scrape is recorded then, once"
     REQUIRE(row.size() == 1);
     REQUIRE(row[0]->attributes.at("sleep_state") == "awake");
     REQUIRE(rows_for(agg.on_scrape(later, t0 + 2s)[0], "vllm.unmapped.engine_sleep_state").empty());
+}
+
+TEST_CASE("without signal names there is no allowlist, so no server args are stored") {
+    const auto t = table();
+    WindowAggregator agg(t, "host", 120s);
+    agg.set_engine_config({{"tp_size", "8"}, {"api_key", "sk-secret"}});
+    for (const auto& b : agg.on_scrape(scrape({}), t0))
+        for (const auto& r : b.rows) {
+            REQUIRE(r.key != "vllm.server_args");
+            REQUIRE(r.key != "gen_ai.server.args");
+        }
+}
+
+
+TEST_CASE("engine-log rows go in a batch of their own for the open window, stamped when they were read") {
+    const auto t = table();
+    WindowAggregator agg(t, "host", 120s);
+    const std::vector<gitm::LogRecord> steps = {{"vllm.iteration", 17.93, {{"iteration", "0"}, {"phase", "prefill"}}},
+                                                {"vllm.iteration", 8.1, {{"iteration", "1"}, {"phase", "decode"}}}};
+    REQUIRE_FALSE(agg.log_rows(steps, t0).has_value());  // no window yet: the first scrape opens one
+
+    const auto first = agg.on_scrape(scrape({}), t0);
+    const auto b = agg.log_rows(steps, t0 + 500ms);
+    REQUIRE(b.has_value());
+    REQUIRE(b->window_seq == first.back().window_seq);
+    REQUIRE_FALSE(b->closed_at.has_value());  // never on a closing batch
+    REQUIRE(b->source.has_value());
+    REQUIRE(b->rows.size() == 2);
+    REQUIRE(b->rows[0].key == "vllm.iteration");
+    REQUIRE(b->rows[0].value == 17.93);
+    REQUIRE(b->rows[0].sample_ts == t0 + 500ms);
+    REQUIRE(b->rows[0].host_name == "host");
+    REQUIRE(b->rows[1].attributes.at("phase") == "decode");
+
+    REQUIRE_FALSE(agg.log_rows({}, t0 + 1s).has_value());  // nothing new, no batch
 }

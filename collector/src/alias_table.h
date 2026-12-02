@@ -12,7 +12,12 @@
 
 namespace gitm {
 
-enum class Shape { Gauge, Counter, Histogram, HistogramSumCount, Info };
+// GaugeOnChange: a gauge that is constant for long stretches (a start time, a memory size); stored only
+// when a series is first seen or its value changes.
+enum class Shape { Gauge, Counter, Histogram, HistogramSumCount, Info, GaugeOnChange };
+
+// A shape's name in the data files ("gauge", "histogram_sum_count", ...); throws on an unknown one.
+Shape parse_shape(const std::string& s);
 
 // Shapes that are stored as a per-window delta rather than as read.
 inline bool has_deltas(Shape s) { return s == Shape::Counter || s == Shape::Histogram || s == Shape::HistogramSumCount; }
@@ -26,6 +31,7 @@ struct AliasEntry {
     Shape shape;
     std::string cadence;
     std::vector<std::string> spellings;  // bare family names, without vllm:/vllm_
+    bool unprefixed = false;             // spellings are full names (e.g. process_start_time_seconds), no prefix
 };
 
 struct Match {

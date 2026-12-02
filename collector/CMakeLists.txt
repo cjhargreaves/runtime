@@ -36,7 +36,7 @@ option(GITM_WITH_DCGM "Build the DCGM GPU source (--gpu-source dcgm)" OFF)
 add_library(collector_core
     src/alias_table.cpp src/engine_detect.cpp src/prometheus_parser.cpp src/db.cpp
     src/aggregator.cpp src/fetcher.cpp src/scrape_loop.cpp src/options.cpp
-    src/gpu_fields.cpp src/gpu_source.cpp src/gpu_rows.cpp src/self_cost.cpp)
+    src/gpu_fields.cpp src/gpu_source.cpp src/gpu_rows.cpp src/self_cost.cpp src/engine_log.cpp src/log_tail.cpp src/signal_names.cpp)
 target_compile_options(collector_core PRIVATE -Wall -Wextra)
 target_include_directories(collector_core PUBLIC src)
 target_link_libraries(collector_core PUBLIC nlohmann_json::nlohmann_json PostgreSQL::PostgreSQL CURL::libcurl Threads::Threads)
@@ -73,7 +73,8 @@ enable_testing()
 add_executable(collector_tests tests/smoke_test.cpp tests/alias_table_test.cpp tests/prometheus_parser_test.cpp
     tests/db_test.cpp tests/aggregator_test.cpp tests/fetcher_test.cpp
     tests/scrape_loop_test.cpp tests/bench_test.cpp tests/options_test.cpp
-    tests/gpu_fields_test.cpp tests/gpu_rows_test.cpp tests/self_cost_test.cpp tests/engine_detect_test.cpp)
+    tests/gpu_fields_test.cpp tests/gpu_rows_test.cpp tests/self_cost_test.cpp tests/engine_detect_test.cpp
+    tests/engine_log_test.cpp tests/log_tail_test.cpp tests/signal_names_test.cpp)
 target_compile_definitions(collector_tests PRIVATE
     COLLECTOR_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
     COLLECTOR_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
