@@ -22,7 +22,7 @@ DCGM host engine ─C API─► DcgmGpuSource ────► Readings ┼─►
 
 A **batch** (`Batch` in `aggregator.h`) holds the rows for one window: a local `window_seq`, the window's start and planned end, optionally `closed_at` and `coverage` (set together on the batch that ends the window), the window's `source` (model, engine, version) and the `MetricRow`s. The scrape thread cannot know database ids, so rows carry only the sequence number; the writer opens the `windows` row on first sight of a sequence, receives the generated `window_id` and stamps it on the rows.
 
-Per tick the aggregator can emit up to two batches: the closing batch of the window that just ended (if any), then this scrape's gauge rows for the current window.
+Per tick the aggregator can emit: the closing batch of the window that just ended (if any, or one closed at the last good scrape after a pause or reset), this scrape's gauge rows for the current window, and with `--engine-log` a batch of log rows.
 
 ## Startup sequence (`main.cpp`)
 
@@ -31,6 +31,7 @@ Per tick the aggregator can emit up to two batches: the closing batch of the win
 3. Connect once to the database. A failure prints the libpq error (and a note if the default connection string was used) and exits 1. This connection is closed at once; the writer makes its own.
 4. Find the engine (`attach`): fetch `--url`, or probe `localhost:8000` then `localhost:30000`; a URL is a hit when it answers HTTP 200 and its page names exactly one of `vllm` or `sglang` (`# HELP`/`# TYPE` lines count). Probe timeout is the larger of 4 ticks and 10 s. No engine found: prints one line per URL tried and exits 2. `--mode gpu-only` skips this step and step 5, and uses an empty alias table.
 5. Load the alias table: `--aliases`, else `data/vllm_aliases.json` or `data/sglang_aliases.json` beside the binary. A table whose `engine` differs from the detected engine exits 2; an unreadable or invalid table exits 1.
+5b. With `--engine-log`, load `data/<engine>_engine_log.json` (invalid: exit 1). Then load `data/signal_names.json` (absent: engine keys are stored, with a note); it exits 1 if invalid, or if an engine core key (or with `--engine-log` a log row key) has no entry.
 6. If `--gpu-source` is `fake` or `dcgm`, load the field table (`--gpu-fields`, else `data/dcgm_fields.json` beside the binary). For `dcgm`, connect to nv-hostengine, enumerate GPUs and set up the watch (see data-tables.md); a failure exits 1.
 7. Install SIGINT and SIGTERM handlers (they set a flag; nothing else).
 8. Probe the engine's version once and print what each endpoint said, then print the `mode ...` line and start both threads. `--mode loop` then prints one JSON line on stdout (`host_name`, `engine`, `metrics_url`). `--mode gpu-only` probes no version.
@@ -59,7 +60,7 @@ For each batch: retry any waiting closing batches first; then connect if there i
 | Code | When |
 | -- | -- |
 | 0 | `--help`, or a clean stop |
-| 1 | cannot connect to Postgres at startup; alias or field table unreadable or invalid; DCGM initialisation failed |
+| 1 | cannot connect to Postgres at startup; alias, field, engine-log or signal-names table unreadable or invalid; an engine key with no signal-names entry; a bad `--engine-config` at startup; DCGM initialisation failed |
 | 2 | bad option or missing value; no engine metrics found; the alias table is for a different engine |
 
 ## Source map (`src/`)
@@ -72,6 +73,9 @@ For each batch: retry any waiting closing batches first; then connect if there i
 | `prometheus_parser.{h,cpp}` | text exposition to `Sample`s (name, labels, value) |
 | `engine_detect.{h,cpp}` | engine identification, URL probing, version probe |
 | `alias_table.{h,cpp}` | metric-name table loader and lookup |
+| `signal_names.{h,cpp}` | the stored (OTel-style) keys, ops and attribute renames from `signal_names.json` |
+| `engine_log.{h,cpp}`, `log_tail.{h,cpp}` | engine-log line table and parser; the log follower |
+| `text.h` | small string helpers |
 | `aggregator.{h,cpp}`, `window.h` | windows, deltas, coverage, resets (pure logic, no threads) |
 | `gpu_fields.{h,cpp}`, `gpu_rows.{h,cpp}`, `gpu_source.{h,cpp}` | DCGM field table, GPU readings to rows, the fake source |
 | `dcgm_gpu_source.{h,cpp}` | the DCGM C API source (built only with `-DGITM_WITH_DCGM=ON`) |

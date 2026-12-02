@@ -23,7 +23,7 @@ TEST_CASE("only a database is required; --url and the rest default") {
     REQUIRE(o->host_name == "default-host");
     REQUIRE(o->aliases_path == "/data/aliases.json");
     REQUIRE(o->tick == 1000ms);
-    REQUIRE(o->window == 120s);
+    REQUIRE(o->window == 1s);
     REQUIRE(o->fetch_timeout == 4000ms);  // 4 x tick
     REQUIRE(o->max_queue == 1024);
     REQUIRE(o->stats_interval == 60s);
@@ -100,6 +100,14 @@ TEST_CASE("bad input is rejected with a message") {
     REQUIRE_FALSE(parse({"--url"}, error).has_value());
     REQUIRE(error == "missing value for --url");
 
+    // No window flag: a tick over the 1 s default sets the window; one under it leaves the default.
+    auto slow = parse({"--url", "u", "--db", "d", "--tick-ms", "5000"}, error);
+    REQUIRE(slow.has_value());
+    REQUIRE(slow->window == std::chrono::milliseconds(5000));
+    auto fast = parse({"--url", "u", "--db", "d", "--tick-ms", "200"}, error);
+    REQUIRE(fast.has_value());
+    REQUIRE(fast->window == std::chrono::milliseconds(1000));
+
     REQUIRE_FALSE(parse({"--url", "u", "--db", "d", "--window-s", "1", "--tick-ms", "5000"}, error).has_value());
     REQUIRE(error.find("at least one tick") != std::string::npos);
 
@@ -153,14 +161,30 @@ TEST_CASE("gpu-only needs a GPU source, and ignores the engine flags with a note
     REQUIRE(error.find("--gpu-source fake or dcgm") != std::string::npos);
 
     const auto o = parse({"--db", "d", "--mode", "gpu-only", "--gpu-source", "fake", "--url", "u", "--aliases",
-                          "/a.json"}, error);
+                          "/a.json", "--engine-config", "/c.json", "--engine-log", "/out/vllm.log"}, error);
     REQUIRE(o.has_value());
     REQUIRE(o->url.empty());
     REQUIRE(o->aliases_path.empty());
-    REQUIRE(o->ignored == std::vector<std::string>{"--url", "--aliases"});
+    REQUIRE(o->engine_config_path.empty());
+    REQUIRE(o->engine_log_path.empty());
+    REQUIRE(o->ignored == std::vector<std::string>{"--url", "--aliases", "--engine-config", "--engine-log"});
 
     REQUIRE(parse({"--db", "d", "--mode", "gpu-only", "--gpu-source", "fake"}, error)->ignored.empty());
     REQUIRE(parse({"--db", "d", "--url", "u"}, error)->ignored.empty());  // the other modes use them
+}
+
+TEST_CASE("the engine config file is named by a flag, and is unset by default") {
+    std::string error;
+    REQUIRE(parse({"--url", "u", "--db", "d"}, error)->engine_config_path.empty());
+    REQUIRE(parse({"--url", "u", "--db", "d", "--engine-config", "/run/args.json"}, error)->engine_config_path ==
+            "/run/args.json");
+}
+
+TEST_CASE("the engine log file is named by a flag, and is unset by default") {
+    std::string error;
+    REQUIRE(parse({"--url", "u", "--db", "d"}, error)->engine_log_path.empty());
+    REQUIRE(parse({"--url", "u", "--db", "d", "--engine-log", "/out/vllm.log"}, error)->engine_log_path ==
+            "/out/vllm.log");
 }
 
 TEST_CASE("the DCGM host defaults to localhost and can point at another hostengine") {

@@ -147,6 +147,7 @@ void Database::close_window(const std::string& window_id, TimePoint actual_end,
         set("self_tick_ms_max", "float8", number(c.tick_ms_max));
         set("self_prom_scrape_ms_mean", "float8", number(c.prom_scrape_ms_mean));
         set("self_gpu_poll_ms_mean", "float8", number(c.gpu_poll_ms_mean));
+        set("self_log_read_ms_mean", "float8", number(c.log_read_ms_mean));
         set("self_merge_ms_mean", "float8", number(c.merge_ms_mean));
         set("self_emit_ms_mean", "float8", number(c.emit_ms_mean));
         set("self_backlog_rows_max", "bigint", std::to_string(c.backlog_rows_max));

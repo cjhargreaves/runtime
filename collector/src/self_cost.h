@@ -25,6 +25,7 @@ struct TickCost {
     double tick_ms = 0;         // the whole tick
     double prom_scrape_ms = 0;  // fetching /metrics
     double gpu_poll_ms = 0;     // reading the GPU source
+    double log_read_ms = 0;     // reading and parsing new engine-log lines
     double merge_ms = 0;        // parsing and turning samples into rows
     double emit_ms = 0;         // handing batches to the writer queue
     std::uint64_t backlog_rows = 0;  // rows queued for the writer at the end of the tick
@@ -50,7 +51,7 @@ private:
     struct Acc {
         std::uint64_t n = 0;
         double tick_sum = 0, tick_max = 0;
-        double scrape_sum = 0, gpu_sum = 0, merge_sum = 0, emit_sum = 0;
+        double scrape_sum = 0, gpu_sum = 0, log_sum = 0, merge_sum = 0, emit_sum = 0;
         double cpu_sum = 0, cpu_max = 0;
         std::uint64_t rss_last = 0, rss_max = 0;
         int threads_last = 0, threads_max = 0;

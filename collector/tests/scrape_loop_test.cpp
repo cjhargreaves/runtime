@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <sstream>
 #include <thread>
 
@@ -11,6 +12,7 @@
 
 #include "db_probe.h"
 #include "scrape_loop.h"
+#include "signal_names.h"
 
 using namespace std::chrono_literals;
 using gitm::LoopConfig;
@@ -36,6 +38,72 @@ public:
 private:
     std::atomic<int> calls_{0};
 };
+
+// Hands the loop engine-log lines: a few vLLM step lines on every read, numbered on.
+class StepLog : public gitm::LogSource {
+public:
+    bool read(std::vector<std::string>& lines) override {
+        for (int k = 0; k < 3; ++k)
+            lines.push_back("Engine 000: Iteration(" + std::to_string(next_++) +
+                            "): 0 context requests, 0 context tokens, 1 generation requests, 1 generation tokens, "
+                            "iteration elapsed time: 8.00 ms, GPU KV cache usage: 0.0%");
+        return true;
+    }
+
+private:
+    int next_ = 0;
+};
+
+// One vLLM step line per read, numbered on.
+class OneStepLog : public gitm::LogSource {
+public:
+    bool read(std::vector<std::string>& lines) override {
+        lines.push_back("Engine 000: Iteration(" + std::to_string(next_++) +
+                        "): 0 context requests, 0 context tokens, 1 generation requests, 1 generation tokens, "
+                        "iteration elapsed time: 8.00 ms, GPU KV cache usage: 0.0%");
+        return true;
+    }
+
+private:
+    int next_ = 0;
+};
+
+// One step line per read, numbered by the fetch it follows (the loop reads the log right after a good fetch), so
+// each tick's record can be told apart.
+class FetchNumberedLog : public gitm::LogSource {
+public:
+    explicit FetchNumberedLog(std::shared_ptr<std::atomic<int>> fetches) : fetches_(std::move(fetches)) {}
+    bool read(std::vector<std::string>& lines) override {
+        lines.push_back("Engine 000: Iteration(" + std::to_string(fetches_->load()) +
+                        "): 0 context requests, 0 context tokens, 1 generation requests, 1 generation tokens, "
+                        "iteration elapsed time: 8.00 ms, GPU KV cache usage: 0.0%");
+        return true;
+    }
+
+private:
+    std::shared_ptr<std::atomic<int>> fetches_;
+};
+
+// Restarts quietly (only process_start_time_seconds changes) at fetch `at`, counting fetches into `count`.
+class CountedRestart : public gitm::Fetcher {
+public:
+    CountedRestart(int at, std::shared_ptr<std::atomic<int>> count) : at_(at), count_(std::move(count)) {}
+    bool fetch(std::string& body) override {
+        const int n = ++*count_;
+        body = "vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 1\n"
+               "vllm:prompt_tokens_total{engine=\"0\"} " + std::to_string(n * 10) + "\n"
+               "process_start_time_seconds " + std::string(n < at_ ? "1000" : "2000") + "\n";
+        return true;
+    }
+
+private:
+    int at_;
+    std::shared_ptr<std::atomic<int>> count_;
+};
+
+gitm::EngineLogTable log_lines() {
+    return gitm::EngineLogTable::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "vllm_engine_log.json");
+}
 
 gitm::AliasTable table() {
     return gitm::AliasTable::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "vllm_aliases.json");
@@ -354,23 +422,23 @@ TEST_CASE("GPU rows from the fake source land in the database with their device 
     REQUIRE(probe.scalar("SELECT count(DISTINCT device_id) FROM metrics WHERE " + host +
                          " AND key='hw.gpu.utilization'") == "8");
     REQUIRE(probe.scalar("SELECT count(DISTINCT key) FROM metrics WHERE " + host +
-                         " AND key IN ('nvidia.gr_engine_active','nvidia.sm_active','nvidia.tensor_pipe_active',"
-                         "'nvidia.dram_active')") == "4");
-    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key='nvidia.sm_occupancy'") == "0");
+                         " AND key IN ('hw.gpu.graphics_engine.active','hw.gpu.sm.active','hw.gpu.tensor_pipe.active',"
+                         "'hw.gpu.dram.active')") == "4");
+    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key='hw.gpu.sm.occupancy'") == "0");
 
     // The counter that moves shows up as a positive per-window delta, one row per device.
     REQUIRE(probe.scalar("SELECT bool_and(value > 0) FROM metrics WHERE " + host +
-                         " AND key='nvidia.throttle_time' AND attributes->>'reason'='sw_power_cap'") == "t");
+                         " AND key='hw.gpu.throttle.time' AND attributes->>'hw.gpu.throttle.reason'='sw_power_cap'") == "t");
     REQUIRE(probe.scalar("SELECT count(*) FROM metrics m WHERE m." + host +
-                         " AND key='nvidia.throttle_time' AND attributes->>'reason'='sw_power_cap' GROUP BY window_id "
+                         " AND key='hw.gpu.throttle.time' AND attributes->>'hw.gpu.throttle.reason'='sw_power_cap' GROUP BY window_id "
                          "ORDER BY 1 LIMIT 1") == "8");
 
     // NVLink: one total per device (8 series), tx and rx, with no link.
     REQUIRE(probe.scalar("SELECT count(DISTINCT device_id) FROM metrics WHERE " + host +
-                         " AND key='nvidia.nvlink.tx_bytes_per_s' AND link_id IS NULL") == "8");
+                         " AND key='hw.gpu.nvlink.throughput' AND attributes->>'network.io.direction'='transmit' AND link_id IS NULL") == "8");
     REQUIRE(probe.scalar("SELECT count(DISTINCT device_id) FROM metrics WHERE " + host +
-                         " AND key='nvidia.nvlink.rx_bytes_per_s' AND link_id IS NULL") == "8");
-    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key LIKE 'nvidia.nvlink.%' AND link_id IS NOT NULL") == "0");
+                         " AND key='hw.gpu.nvlink.throughput' AND attributes->>'network.io.direction'='receive' AND link_id IS NULL") == "8");
+    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key LIKE 'hw.gpu.nvlink.%' AND link_id IS NOT NULL") == "0");
 
     // GPU rows share the vLLM rows' windows.
     REQUIRE(probe.scalar("SELECT count(*) FROM metrics m WHERE m." + host + " AND key LIKE 'hw.gpu.%'"
@@ -413,10 +481,14 @@ TEST_CASE("every window the loop writes says which model, engine and version it 
     probe.clean();
 
     const auto aliases = table();
+    const auto names = gitm::SignalNames::load(std::filesystem::path(COLLECTOR_DATA_DIR) / "signal_names.json", aliases);
     {
         ScrapeLoop loop(config(), aliases, std::make_unique<GrowingEndpoint>(),
                         [] { return std::make_unique<gitm::Database>(dbtest::conninfo()); });
-        loop.set_version_probe([] { return std::string("9.9.9"); });
+        loop.set_version_probe([] {
+            return gitm::EngineInfo{"9.9.9", {{"vllm.parallel.tensor_parallel_size", "8"}, {"vllm.model.hf_token", "x"}}};
+        });
+        loop.set_signal_names(names);
         loop.start();
         std::this_thread::sleep_for(700ms);
         loop.stop();
@@ -427,6 +499,11 @@ TEST_CASE("every window the loop writes says which model, engine and version it 
     REQUIRE(probe.scalar("SELECT count(*) FROM windows WHERE " + host +
                          " AND (model_name IS DISTINCT FROM 'test/model' OR engine_name IS DISTINCT FROM 'vllm'"
                          " OR engine_version IS DISTINCT FROM '9.9.9')") == "0");
+    // The engine's config lands once, as one row with its allowed args as attributes.
+    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key='gen_ai.server.args'") == "1");
+    REQUIRE(probe.scalar("SELECT attributes->>'parallel.tensor_parallel_size' FROM metrics WHERE " + host +
+                         " AND key='gen_ai.server.args'") == "8");
+    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND attributes ? 'model.hf_token'") == "0");
     probe.clean();
 }
 
@@ -637,6 +714,24 @@ public:
         const int since = n < at_ ? n : n - at_ + 1;
         body = "vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 1\n"
                "vllm:prompt_tokens_total{engine=\"0\"} " + std::to_string(since * 10) + "\n";
+        return true;
+    }
+
+private:
+    int at_;
+    std::atomic<int> calls_{0};
+};
+
+// An engine that restarts between two scrapes without a failed one or a counter going down: only its
+// process start time (process_start_time_seconds) changes, at fetch `at`.
+class RestartsQuietlyAt : public gitm::Fetcher {
+public:
+    explicit RestartsQuietlyAt(int at) : at_(at) {}
+    bool fetch(std::string& body) override {
+        const int n = ++calls_;
+        body = "vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 1\n"
+               "vllm:prompt_tokens_total{engine=\"0\"} " + std::to_string(n * 10) + "\n"
+               "process_start_time_seconds " + std::string(n < at_ ? "1000" : "2000") + "\n";
         return true;
     }
 
@@ -920,8 +1015,158 @@ TEST_CASE("with no engine the loop writes GPU-only windows, and a failed GPU rea
                          "FROM windows WHERE " + host) == "t");
     REQUIRE(probe.scalar("SELECT count(DISTINCT device_id) FROM metrics WHERE " + host +
                          " AND key='hw.gpu.utilization'") == "2");
-    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key NOT LIKE 'hw.gpu.%' "
-                         "AND key NOT LIKE 'nvidia.%'") == "0");  // nothing from an engine
-    REQUIRE(std::stoi(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key='nvidia.throttle_time'")) > 0);
+    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key NOT LIKE 'hw.%'") == "0");  // nothing from an engine
+    REQUIRE(std::stoi(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key='hw.gpu.throttle.time'")) > 0);
     probe.clean();
+}
+
+TEST_CASE("engine-log steps land in the window open when they were read, and their read cost is stored") {
+    dbtest::Probe probe;
+    if (!probe.ok()) SKIP("local Postgres not reachable");
+    probe.clean();
+
+    auto c = config();
+    c.self_cost = true;
+    const auto aliases = table();
+    const auto lines = log_lines();
+    std::uint64_t ticks = 0;
+    {
+        ScrapeLoop loop(c, aliases, std::make_unique<GrowingEndpoint>(),
+                        [] { return std::make_unique<gitm::Database>(dbtest::conninfo()); });
+        loop.set_engine_log(std::make_unique<StepLog>(), lines);
+        loop.start();
+        std::this_thread::sleep_for(700ms);
+        loop.stop();
+        REQUIRE(loop.stats().write_errors == 0);
+        REQUIRE(loop.stats().log_lines_missed == 0);
+        REQUIRE(loop.stats().log_lines_unparsed == 0);
+        ticks = loop.stats().ticks;
+    }
+
+    const std::string host = "host_name='" + dbtest::kTestHost + "'";
+    const auto steps = std::stoull(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key='vllm.step.decode'"));
+    REQUIRE(steps >= 3 * ticks);  // three per good tick, plus the final read at stop
+    // Every step row sits inside its window, numbered without gaps.
+    REQUIRE(probe.scalar("SELECT count(*) FROM metrics m JOIN windows w USING (window_id) WHERE m." + host +
+                         " AND m.key='vllm.step.decode' AND (m.sample_ts < w.window_start OR"
+                         " m.sample_ts > coalesce(w.window_end, w.window_start + interval '1 hour'))") == "0");
+    REQUIRE(probe.scalar("SELECT max((attributes->>'iteration')::int) + 1 = count(*) FROM metrics WHERE " + host +
+                         " AND key='vllm.step.decode'") == "t");
+    // Decode-only steps: no prefill rows.
+    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key='vllm.step.prefill'") == "0");
+    // The log stage's cost is on every closed window.
+    REQUIRE(probe.scalar("SELECT bool_and(self_log_read_ms_mean IS NOT NULL AND self_log_read_ms_mean >= 0)"
+                         " FROM windows WHERE " + host + " AND ticks_expected IS NOT NULL") == "t");
+    probe.clean();
+}
+
+TEST_CASE("without an engine log the log stage costs nothing") {
+    dbtest::Probe probe;
+    if (!probe.ok()) SKIP("local Postgres not reachable");
+    probe.clean();
+
+    auto c = config();
+    c.self_cost = true;
+    const auto aliases = table();
+    {
+        ScrapeLoop loop(c, aliases, std::make_unique<GrowingEndpoint>(),
+                        [] { return std::make_unique<gitm::Database>(dbtest::conninfo()); });
+        loop.start();
+        std::this_thread::sleep_for(500ms);
+        loop.stop();
+    }
+    const std::string host = "host_name='" + dbtest::kTestHost + "'";
+    REQUIRE(probe.scalar("SELECT bool_and(self_log_read_ms_mean = 0) FROM windows WHERE " + host +
+                         " AND ticks_expected IS NOT NULL") == "t");
+    REQUIRE(probe.scalar("SELECT count(*) FROM metrics WHERE " + host + " AND key='vllm.step.decode'") == "0");
+    probe.clean();
+}
+
+TEST_CASE("a restart seen only in the engine's start time makes the loop ask for its version and config again") {
+    auto c = skip_config();
+    c.tick = 20ms;
+    const auto aliases = table();
+    ScrapeLoop loop(c, aliases, std::make_unique<RestartsQuietlyAt>(8), no_db);
+    auto probes = std::make_shared<std::atomic<int>>(0);
+    loop.set_version_probe([probes] {
+        ++*probes;
+        return gitm::EngineInfo{"0.31.0", {}};
+    });
+    loop.start();
+    std::this_thread::sleep_for(500ms);
+    loop.stop();
+    REQUIRE(loop.stats().ticks >= 10);
+    REQUIRE(loop.stats().counter_resets_detected == 1);  // nothing went down, but the start time changed
+    REQUIRE(probes->load() == 2);                       // at startup, and once after the restart
+}
+
+TEST_CASE("log lines read on the tick an engine restart is seen are not stored under the new engine") {
+    dbtest::Probe probe;
+    if (!probe.ok()) SKIP("local Postgres not reachable");
+    probe.clean();
+
+    auto c = config();
+    const auto aliases = table();
+    const auto lines = log_lines();
+    {
+        ScrapeLoop loop(c, aliases, std::make_unique<RestartsQuietlyAt>(8),
+                        [] { return std::make_unique<gitm::Database>(dbtest::conninfo()); });
+        loop.set_engine_log(std::make_unique<OneStepLog>(), lines);
+        loop.start();
+        std::this_thread::sleep_for(500ms);
+        loop.stop();
+        REQUIRE(loop.stats().counter_resets_detected == 1);
+        REQUIRE(loop.stats().write_errors == 0);
+    }
+
+    // Reads are numbered without gaps, so the one read on the restart tick is the only missing iteration.
+    const std::string host = "host_name='" + dbtest::kTestHost + "'";
+    REQUIRE(probe.scalar("SELECT max((attributes->>'iteration')::int) + 1 - count(*) FROM metrics WHERE " + host +
+                         " AND key='vllm.step.decode'") == "1");
+    probe.clean();
+}
+
+TEST_CASE("the restart tick's log record is dropped and the next tick's lands in the new window") {
+    dbtest::Probe probe;
+    if (!probe.ok()) SKIP("local Postgres not reachable");
+    probe.clean();
+
+    auto c = config();
+    const auto aliases = table();
+    const auto lines = log_lines();
+    auto fetches = std::make_shared<std::atomic<int>>(0);
+    {
+        // The restart is seen on a successful scrape: fetch 8. Its record is iteration 8, the next tick's is 9.
+        ScrapeLoop loop(c, aliases, std::make_unique<CountedRestart>(8, fetches),
+                        [] { return std::make_unique<gitm::Database>(dbtest::conninfo()); });
+        loop.set_engine_log(std::make_unique<FetchNumberedLog>(fetches), lines);
+        loop.start();
+        std::this_thread::sleep_for(500ms);
+        loop.stop();
+        REQUIRE(loop.stats().counter_resets_detected == 1);
+        REQUIRE(loop.stats().write_errors == 0);
+    }
+
+    const std::string where = "FROM metrics WHERE host_name='" + dbtest::kTestHost +
+                              "' AND key='vllm.step.decode' AND attributes->>'iteration'=";
+    REQUIRE(probe.scalar("SELECT count(*) " + where + "'7'") == "1");  // the old engine's last tick
+    REQUIRE(probe.scalar("SELECT count(*) " + where + "'8'") == "0");  // the restart tick
+    REQUIRE(probe.scalar("SELECT count(*) " + where + "'9'") == "1");  // the tick after it
+    // The next tick's record is in a later window than the old engine's.
+    const auto start_of = [&](const char* iteration) {
+        return "(SELECT w.window_start FROM metrics m JOIN windows w USING (window_id) WHERE m.host_name='" +
+               std::string(dbtest::kTestHost) + "' AND m.key='vllm.step.decode' AND m.attributes->>'iteration'='" +
+               iteration + "')";
+    };
+    REQUIRE(probe.scalar("SELECT " + start_of("9") + " > " + start_of("7")) == "t");
+    probe.clean();
+}
+
+TEST_CASE("the closing-batch queue holds ten minutes of windows, whatever their length") {
+    using std::chrono::milliseconds;
+    REQUIRE(gitm::max_pending_closing(milliseconds(1000)) == 600);
+    REQUIRE(gitm::max_pending_closing(milliseconds(120000)) == 5);
+    REQUIRE(gitm::max_pending_closing(milliseconds(250)) == 2400);
+    REQUIRE(gitm::max_pending_closing(milliseconds(400000)) == 2);  // rounded up: an outage under 10 min is covered
+    REQUIRE(gitm::max_pending_closing(milliseconds(3600000)) == 1);  // never none
 }

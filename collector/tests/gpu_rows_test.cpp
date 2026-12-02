@@ -30,6 +30,15 @@ std::vector<const MetricRow*> rows_for(const std::vector<MetricRow>& rows, const
     return out;
 }
 
+// Rows of `key` whose attribute `name` is `value` (keys shared by several fields, e.g. hw.errors).
+std::vector<const MetricRow*> rows_for(const std::vector<MetricRow>& rows, const std::string& key, const std::string& name,
+                                       const std::string& value) {
+    std::vector<const MetricRow*> out;
+    for (const auto* r : rows_for(rows, key))
+        if (r->attributes.count(name) && r->attributes.at(name) == value) out.push_back(r);
+    return out;
+}
+
 std::vector<GpuReading> readings(gitm::FakeGpuSource& src) {
     std::vector<GpuReading> out;
     REQUIRE(src.read(out));
@@ -53,9 +62,9 @@ TEST_CASE("gauges: one row per device per gauge field, counters excluded") {
     REQUIRE(util[0]->sample_ts == t0);
     REQUIRE_FALSE(util[0]->link_id.has_value());
 
-    REQUIRE(rows_for(rows, "nvidia.sm_active").size() == 8);
-    REQUIRE(rows_for(rows, "nvidia.throttle_time").empty());      // counters are not gauge rows
-    REQUIRE(rows_for(rows, "nvidia.ecc_volatile_sbe").empty());
+    REQUIRE(rows_for(rows, "hw.gpu.sm.active").size() == 8);
+    REQUIRE(rows_for(rows, "hw.gpu.throttle.time").empty());      // counters are not gauge rows
+    REQUIRE(rows_for(rows, "hw.errors", "error.type", "ecc_volatile_sbe").empty());
 }
 
 TEST_CASE("deltas: counters are measured from the window's opening readings") {
@@ -72,12 +81,12 @@ TEST_CASE("deltas: counters are measured from the window's opening readings") {
     std::vector<MetricRow> rows;
     b.deltas(&close, t0 + 20s, rows);
 
-    const auto throttle = rows_for(rows, "nvidia.throttle_time");
+    const auto throttle = rows_for(rows, "hw.gpu.throttle.time");
     REQUIRE(throttle.size() == 10);  // 5 reason fields x 2 devices
     int moved = 0;
     for (const auto* r : throttle) {
         REQUIRE(r->sample_ts == t0 + 20s);
-        if (r->attributes.at("reason") == "sw_power_cap") {
+        if (r->attributes.at("hw.gpu.throttle.reason") == "sw_power_cap") {
             REQUIRE(r->value == 3'000'000);
             ++moved;
         } else {
@@ -85,7 +94,7 @@ TEST_CASE("deltas: counters are measured from the window's opening readings") {
         }
     }
     REQUIRE(moved == 2);
-    REQUIRE(rows_for(rows, "nvidia.ecc_volatile_dbe").size() == 2);
+    REQUIRE(rows_for(rows, "hw.errors", "error.type", "ecc_volatile_dbe").size() == 2);
     REQUIRE(rows_for(rows, "hw.gpu.utilization").empty());  // gauges are not delta rows
 }
 
@@ -166,8 +175,8 @@ TEST_CASE("NVLink: one tx and one rx total row per device, with no link") {
     std::vector<MetricRow> rows;
     b.gauges(readings(src), t0, rows);
 
-    const auto tx = rows_for(rows, "nvidia.nvlink.tx_bytes_per_s");
-    const auto rx = rows_for(rows, "nvidia.nvlink.rx_bytes_per_s");
+    const auto tx = rows_for(rows, "hw.gpu.nvlink.throughput", "network.io.direction", "transmit");
+    const auto rx = rows_for(rows, "hw.gpu.nvlink.throughput", "network.io.direction", "receive");
     REQUIRE(tx.size() == 8);
     REQUIRE(rx.size() == 8);
 
@@ -240,10 +249,10 @@ TEST_CASE("GPU rows join the vLLM windows: gauges every tick, deltas at the boun
     const auto boundary = agg.on_scrape(vllm_samples(), t0 + 3s, &r4);
 
     REQUIRE(boundary.size() == 2);
-    const auto moved = rows_for(boundary[0].rows, "nvidia.throttle_time");
+    const auto moved = rows_for(boundary[0].rows, "hw.gpu.throttle.time");
     REQUIRE(moved.size() == 10);
     for (const auto* r : moved)
-        if (r->attributes.at("reason") == "sw_power_cap") REQUIRE(r->value == 3'000'000);
+        if (r->attributes.at("hw.gpu.throttle.reason") == "sw_power_cap") REQUIRE(r->value == 3'000'000);
     REQUIRE(rows_for(boundary[1].rows, "hw.gpu.utilization").size() == 2);  // the new window's first gauges
 }
 
@@ -260,7 +269,7 @@ TEST_CASE("a GPU counter that goes down closes the window without deltas") {
     const auto batches = agg.on_scrape(vllm_samples(), t0 + 2s, &after);
     REQUIRE(agg.resets_detected() == 1);
     REQUIRE(batches[0].closed_at.has_value());
-    const auto ecc = rows_for(batches[0].rows, "nvidia.ecc_volatile_sbe");
+    const auto ecc = rows_for(batches[0].rows, "hw.errors", "error.type", "ecc_volatile_sbe");
     REQUIRE(ecc.size() == 1);
     REQUIRE(ecc[0]->value == 4);  // 104 - 100, read before the reset and not mixed with the 7
 }
@@ -278,7 +287,7 @@ TEST_CASE("a GPU reset seen by the final read closes the window at the last good
     REQUIRE(closing.has_value());
     REQUIRE(agg.resets_detected() == 1);
     REQUIRE(closing->closed_at == t0 + 2s);  // one tick after the last good scrape, not at shutdown
-    const auto ecc = rows_for(closing->rows, "nvidia.ecc_volatile_sbe");
+    const auto ecc = rows_for(closing->rows, "hw.errors", "error.type", "ecc_volatile_sbe");
     REQUIRE(ecc.size() == 1);
     REQUIRE(ecc[0]->value == 4);
 }
@@ -307,10 +316,10 @@ TEST_CASE("a failed GPU poll leaves gauges missing and that window without GPU d
     // The poll failed again at the boundary: the closing batch has no GPU deltas, and the
     // next window has no baseline, so it gets none either.
     const auto boundary = agg.on_scrape(vllm_samples(), t0 + 3s, nullptr);
-    REQUIRE(rows_for(boundary[0].rows, "nvidia.throttle_time").empty());
+    REQUIRE(rows_for(boundary[0].rows, "hw.gpu.throttle.time").empty());
     auto later = readings(src);
     const auto next_boundary = agg.on_scrape(vllm_samples(), t0 + 6s, &later);
-    REQUIRE(rows_for(next_boundary[0].rows, "nvidia.throttle_time").empty());
+    REQUIRE(rows_for(next_boundary[0].rows, "hw.gpu.throttle.time").empty());
 }
 
 TEST_CASE("with no engine, GPU reads alone open and close windows, which name no engine") {
@@ -332,12 +341,12 @@ TEST_CASE("with no engine, GPU reads alone open and close windows, which name no
     const auto boundary = agg.on_scrape(no_samples, t0 + 120s, &r1);
     REQUIRE(boundary.size() == 2);  // the closing batch, then the new window's gauges
     REQUIRE(boundary[0].coverage.has_value());
-    REQUIRE(rows_for(boundary[0].rows, "nvidia.throttle_time").size() == 2 * 5);  // a delta per device and reason
+    REQUIRE(rows_for(boundary[0].rows, "hw.gpu.throttle.time").size() == 2 * 5);  // a delta per device and reason
 
     auto r2 = readings(src);
     const auto closing = agg.close(nullptr, t0 + 130s, &r2);  // no engine scrape, the GPU read still gives deltas
     REQUIRE(closing.has_value());
-    REQUIRE_FALSE(rows_for(closing->rows, "nvidia.throttle_time").empty());
+    REQUIRE_FALSE(rows_for(closing->rows, "hw.gpu.throttle.time").empty());
 }
 
 TEST_CASE("without a field table the aggregator behaves exactly as before") {
@@ -346,4 +355,14 @@ TEST_CASE("without a field table the aggregator behaves exactly as before") {
     const std::vector<GpuReading> stray{{0, std::nullopt, 203, 99}};
     const auto batches = agg.on_scrape(vllm_samples(), t0, &stray);
     REQUIRE(rows_for(batches[0].rows, "hw.gpu.utilization").empty());
+}
+
+TEST_CASE("utilization and memory used are stored in OTel's units: a fraction and bytes") {
+    const auto fields = shipped();
+    GpuRowBuilder b(fields, "host");
+    std::vector<MetricRow> rows;
+    b.gauges({{0, std::nullopt, 203, 85}, {0, std::nullopt, 252, 1000}, {0, std::nullopt, 155, 500}}, t0, rows);
+    REQUIRE(rows_for(rows, "hw.gpu.utilization")[0]->value == 0.85);       // DCGM's 85 percent
+    REQUIRE(rows_for(rows, "hw.gpu.memory.usage")[0]->value == 1048576000);  // DCGM's 1000 MiB
+    REQUIRE(rows_for(rows, "hw.power")[0]->value == 500);                    // no scale
 }

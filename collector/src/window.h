@@ -25,7 +25,7 @@ struct WindowSelfCost {
     std::uint64_t rss_bytes_last = 0, rss_bytes_max = 0;
     int threads_last = 0, threads_max = 0;
     double tick_ms_mean = 0, tick_ms_max = 0;
-    double prom_scrape_ms_mean = 0, gpu_poll_ms_mean = 0, merge_ms_mean = 0, emit_ms_mean = 0;
+    double prom_scrape_ms_mean = 0, gpu_poll_ms_mean = 0, log_read_ms_mean = 0, merge_ms_mean = 0, emit_ms_mean = 0;
     std::uint64_t backlog_rows_max = 0;
 };
 

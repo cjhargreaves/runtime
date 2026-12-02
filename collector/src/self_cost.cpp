@@ -80,6 +80,7 @@ void SelfCost::record(const TickCost& t, Clock::time_point now) {
     a.tick_max = std::max(a.tick_max, t.tick_ms);
     a.scrape_sum += t.prom_scrape_ms;
     a.gpu_sum += t.gpu_poll_ms;
+    a.log_sum += t.log_read_ms;
     a.merge_sum += t.merge_ms;
     a.emit_sum += t.emit_ms;
     a.cpu_sum += cpu_percent;
@@ -107,6 +108,7 @@ std::optional<WindowSelfCost> SelfCost::take_window() {
     w.tick_ms_max = round3(a.tick_max);
     w.prom_scrape_ms_mean = round3(a.scrape_sum / n);
     w.gpu_poll_ms_mean = round3(a.gpu_sum / n);
+    w.log_read_ms_mean = round3(a.log_sum / n);
     w.merge_ms_mean = round3(a.merge_sum / n);
     w.emit_ms_mean = round3(a.emit_sum / n);
     w.backlog_rows_max = a.backlog_max;

@@ -1,0 +1,37 @@
+{
+  "engine": "vllm",
+  "note": "Lines read from vLLM's log with --engine-log. Formats checked on vLLM 0.31.0 (job 791). Each regex group fills the field at the same position; each row takes its value and attributes from those fields. With --enable-log-requests (checked on job 811), each request vLLM receives is a vllm.request_received row (value = its max_tokens); count them per window for arrivals.",
+  "lines": [
+    {"name": "iteration", "contains": "Iteration(", "count_unmatched": true, "sequence": "iteration",
+     "regex": "Engine (\\d+): Iteration\\((\\d+)\\): (\\d+) context requests, (\\d+) context tokens, (\\d+) generation requests, (\\d+) generation tokens, iteration elapsed time: ([\\d.]+) ms, GPU KV cache usage: ([\\d.]+)%",
+     "fields": ["engine", "iteration", "context_requests", "context_tokens", "generation_requests", "generation_tokens", "elapsed_ms", "kv_cache_usage_perc"],
+     "derive": [{"name": "kv_cache_usage", "from": "kv_cache_usage_perc", "scale": 0.01}],
+     "rows": [
+       {"key": "vllm.step.prefill", "value": "elapsed_ms", "when": "context_tokens",
+        "attributes": ["engine", "iteration", "context_requests", "context_tokens", "kv_cache_usage", "mixed"]},
+       {"key": "vllm.step.decode", "value": "elapsed_ms", "when": "generation_tokens",
+        "attributes": ["engine", "iteration", "generation_requests", "generation_tokens", "kv_cache_usage", "mixed"]}
+     ]},
+    {"name": "mfu", "contains": "MFU:",
+     "regex": "Engine (\\d+): MFU: ([\\d.]+) TF/s/device ([\\d.]+) GB/s/device",
+     "fields": ["engine", "tflops", "gbytes"],
+     "rows": [
+       {"key": "vllm.mfu.tflops_per_device", "value": "tflops", "attributes": ["engine"]},
+       {"key": "vllm.mfu.gbytes_per_device", "value": "gbytes", "attributes": ["engine"]}
+     ]},
+    {"name": "cudagraph_dispatch", "contains": "cuda_graph.py",
+     "regex": "\\| (\\d+) +\\| (\\d+) +\\| (\\d+) +\\| (\\w+) +\\| (\\d+) +\\|",
+     "fields": ["unpadded_tokens", "padded_tokens", "num_paddings", "runtime_mode", "count"],
+     "rows": [
+       {"key": "vllm.cudagraph_dispatch", "value": "count",
+        "attributes": ["unpadded_tokens", "padded_tokens", "num_paddings", "runtime_mode"]}
+     ]},
+    {"name": "request_received", "contains": "Received request", "count_unmatched": true,
+     "regex": "Received request ([^:\\s]+): params: SamplingParams\\(n=(\\d+),.*? max_tokens=(\\d+),",
+     "fields": ["request_id", "n", "max_tokens"],
+     "rows": [
+       {"key": "vllm.request_received", "value": "max_tokens",
+        "attributes": ["request_id", "n"]}
+     ]}
+  ]
+}

@@ -18,9 +18,11 @@ struct Options {
     std::string aliases_path;
     std::string gpu_source = "none";  // none | fake | dcgm (dcgm only in a build with -DGITM_WITH_DCGM=ON)
     std::string gpu_fields_path;
+    std::string engine_config_path;  // JSON object of the engine's launch args, stored in the server-args row
+    std::string engine_log_path;     // the engine's log file; its per-step lines become rows
     std::string dcgm_host = "localhost";  // nv-hostengine to connect to, "host" or "host:port" (dcgm source only)
     std::chrono::milliseconds tick{1000};
-    std::chrono::milliseconds window{120000};
+    std::chrono::milliseconds window{1000};
     std::chrono::milliseconds fetch_timeout{0};  // 0 = derive from tick
     std::size_t max_queue = 1024;
     std::chrono::seconds stats_interval{60};  // 0 = print only the final summary
