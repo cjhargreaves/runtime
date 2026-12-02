@@ -14,6 +14,21 @@ signatures plus the two numbers the scoring needs (ENG-232):
 * **kv_capacity**: KV p90 per rank above 0.8, or any preemptions. Motivates KV room.
 * **small_batch_decode**: running p90 per rank under 64. Spare compute per step, which
   draft-free speculation can use.
+* **moe_imbalance** (DCGM): on a MoE model with expert parallelism, decode replaying CUDA
+  graphs, SM active differs across GPUs by over 0.05 of busy time (max - min of each GPU's
+  window mean, over the busy share): some GPUs hold busier experts. Like host_bound it
+  needs requests running in at least 90% of ticks. Motivates EPLB. Eager mode alone
+  spreads SM active 6-150x
+  (ENG-99), so it can't tell unless the launch captures graphs and the running p90 per rank
+  is within the largest captured batch (a batch past it runs eager). Prefill steps past the
+  largest captured size also run eager; the snapshot can't count them, so a
+  prefill-heavy window can still read spread from eager steps.
+* **host_bound** (DCGM): requests run in at least 90% of the engine's ticks, and the GPU's
+  graphics engine is active under half of that busy time, so steps wait on the host. The
+  GPU means count idle ticks too, so the mean is divided by the busy share; with work in
+  fewer ticks, idle time can't be told from host waits, so it can't tell. Motivates a
+  bigger CUDA-graph capture size (batches past it run eager) and the mp executor over Ray
+  (Ray moved only host CPU in ENG-99).
 * **side shares**: which SLO binds, as each side's share of the misses. Until ENG-206 gives
   the binding ceiling, this is the whole severity.
 * **goodput gate**: under 5% of offered requests lost (unserved, or missing the SLO),
@@ -30,9 +45,12 @@ Each signature has a strength in [0, 1] (the ramps from the Nov 17 prototype), n
 fitted value. A missing field gives ``cant_tell`` naming the field, never ``quiet``: only
 ``quiet`` may rule a lever out (ENG-169).
 
+The DCGM thresholds are set by hand, not fit: no labeled screen recorded GPU counters.
+Fit them on the first DCGM runs of the training models. Without DCGM rows (the collector
+run without ``--gpu-source dcgm``) both are can't tell.
+
 Post-MVP (left out on purpose): prefill stalls decode (drove no win or loss on the labeled
-screens), prefill budget's per-step check (ENG-230), MoE imbalance and host bound (DCGM),
-spec harm.
+screens), prefill budget's per-step check (ENG-230), spec harm.
 """
 
 from __future__ import annotations
@@ -59,6 +77,9 @@ THRESHOLDS: dict[str, float] = {
     "preempt_per_s": 0.0,    # KV short above this many preemptions per second
     "running_p90": 64,       # small batch below this many running per rank
     "gate_miss": 0.05,       # below this share of requests lost, nothing to win
+    "sm_spread": 0.05,       # MoE imbalance above this SM-active spread, over busy time (uncalibrated)
+    "gr_active": 0.5,        # host bound below this GR-engine-active share of busy time
+    "busy_frac": 0.9,        # the DCGM signatures need requests running in this share of ticks
 }
 #: How far past its threshold a reading goes from strength 0 to 1. TTFT's ramp runs from
 #: its threshold to the full target, so it has no entry.
@@ -67,6 +88,8 @@ RAMPS: dict[str, float] = {
     "kv_p90": 0.15,
     "preempt_per_s": 0.05,
     "running_p90": 48,
+    "sm_spread": 0.15,
+    "gr_active": 0.3,
 }
 
 
@@ -152,6 +175,8 @@ def read_signatures(
     data_parallel_size: int = 1,
     thresholds: Mapping[str, float] | None = None,
     ramps: Mapping[str, float] | None = None,
+    moe_ep: bool | None = None,
+    cuda_graph_max_batch: int | None = None,
 ) -> SignatureReport:
     """The MVP signatures from one telemetry snapshot.
 
@@ -159,6 +184,12 @@ def read_signatures(
     ``preempt_per_s``, ``running_p90``. Engine gauges are summed across DP ranks, so they're
     divided by ``data_parallel_size``. ``ttft_slo_s`` must be the TTFT target the snapshot's
     miss shares were computed against; ``None`` leaves the TTFT branch can't tell.
+
+    DCGM fields read: ``gpu_sm_active_spread``, ``gpu_gr_active_mean``, and the snapshot's
+    ``busy_frac``. ``moe_ep``: the model is MoE and runs expert parallelism (False: MoE
+    imbalance doesn't apply; None: can't tell). ``cuda_graph_max_batch``: the largest batch
+    the launch captures a CUDA graph for (None: eager or unknown, and MoE imbalance can't
+    tell, since eager mode alone spreads SM active).
     """
     th = {**THRESHOLDS, **(thresholds or {})}
     rp = {**RAMPS, **(ramps or {})}
@@ -219,7 +250,59 @@ def read_signatures(
         else:
             gate = _clip((1 - _clip(served) * (1 - missed)) / th["gate_miss"])
 
-    sigs = [overloaded, kv_capacity, small_batch]
+    # DCGM means count idle ticks too, so both DCGM readings are divided by the busy share.
+    busy = g("busy_frac")
+    part_idle = busy is not None and busy < th["busy_frac"]
+
+    moe_motivates = ("enable_eplb:True",)
+    if moe_ep is False:
+        moe = Signature("moe_imbalance", QUIET, 0.0, moe_motivates,
+                        note="not a MoE model with expert parallelism")
+    else:
+        spread = g("gpu_sm_active_spread")
+        cap = cuda_graph_max_batch
+        blocking = ([] if spread is not None else ["gpu_sm_active_spread"]) + (
+            ["moe_ep"] if moe_ep is None else []) + (
+            ["cuda_graph_max_batch"] if cap is None else []) + (
+            ["running_p90"] if running is None else []) + (
+            ["busy_frac"] if busy is None else [])
+        if blocking:
+            moe = Signature("moe_imbalance", CANT_TELL, 0.0, moe_motivates, blocking)
+        elif busy == 0:
+            moe = Signature("moe_imbalance", QUIET, 0.0, moe_motivates,
+                            note="no request ran: idle GPUs show no imbalance")
+        elif running > cap:
+            moe = Signature("moe_imbalance", CANT_TELL, 0.0, moe_motivates,
+                            ["cuda_graph_max_batch"],
+                            f"running p90 {running:g} per rank is past the largest captured "
+                            f"batch {cap}: those steps run eager")
+        elif part_idle:
+            moe = Signature("moe_imbalance", CANT_TELL, 0.0, moe_motivates, ["busy_frac"],
+                            f"requests ran in {busy:.0%} of ticks: idle time hides how far "
+                            "apart the GPUs are")
+        else:
+            moe = _signature("moe_imbalance", moe_motivates,
+                             {"gpu_sm_active_spread": _past(min(spread / busy, 1.0),
+                                                            th["sm_spread"], rp["sm_spread"])})
+    gr = g("gpu_gr_active_mean")
+    host_motivates = ("max_cudagraph_capture_size:up", "distributed_executor_backend:mp")
+    if gr is None or busy is None:
+        host = Signature("host_bound", CANT_TELL, 0.0, host_motivates,
+                         ([] if gr is not None else ["gpu_gr_active_mean"])
+                         + ([] if busy is not None else ["busy_frac"]))
+    elif busy == 0:
+        host = Signature("host_bound", QUIET, 0.0, host_motivates,
+                         note="no request ran: an idle GPU is not host bound")
+    elif part_idle:
+        host = Signature("host_bound", CANT_TELL, 0.0, host_motivates, ["busy_frac"],
+                         f"requests ran in {busy:.0%} of ticks: idle time can't be told "
+                         "from host waits")
+    else:
+        host = _signature("host_bound", host_motivates,
+                          {"gpu_gr_active_mean": _past(-min(gr / busy, 1.0), -th["gr_active"],
+                                                       rp["gr_active"])})
+
+    sigs = [overloaded, kv_capacity, small_batch, moe, host]
     order = {FIRED: 0, CANT_TELL: 1, QUIET: 2}
     # Fired causes first, then fired flags, each by strength.
     sigs.sort(key=lambda s: (order[s.status], s.kind == FLAG, -s.strength))

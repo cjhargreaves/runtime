@@ -20,7 +20,9 @@ def read(**over):
 def test_calm_snapshot_is_all_quiet_and_gated():
     r = read()
     assert {s.name: s.status for s in r.signatures} == {
-        "overloaded": QUIET, "kv_capacity": QUIET, "small_batch_decode": QUIET}
+        "overloaded": QUIET, "kv_capacity": QUIET, "small_batch_decode": QUIET,
+        # No DCGM fields in CALM: the GPU signatures can't tell.
+        "moe_imbalance": CANT_TELL, "host_bound": CANT_TELL}
     # 1.99% of requests lost, 5% opens the gate fully.
     assert r.gate == pytest.approx(0.0199 / 0.05)
 
@@ -175,3 +177,109 @@ def test_unknown_served_load_still_gates_open_on_misses_alone():
 def test_bad_overrides_raise(over):
     with pytest.raises(ValueError):
         read_signatures(CALM, ttft_slo_s=TTFT_SLO, **over)
+
+
+GPU = {"gpu_sm_active_spread": 0.02, "gpu_gr_active_mean": 0.9, "busy_frac": 1.0}
+CAP = 512  # largest captured CUDA-graph batch
+
+
+def test_moe_imbalance_needs_moe_with_ep_and_cuda_graphs():
+    snap = {**CALM, **GPU, "gpu_sm_active_spread": 0.20}
+    fired = read_signatures(snap, ttft_slo_s=TTFT_SLO, moe_ep=True, cuda_graph_max_batch=CAP)
+    s = fired.get("moe_imbalance")
+    assert s.status == FIRED and s.strength == pytest.approx(1.0)
+    assert s.motivates == ("enable_eplb:True",) and s.kind == "cause"
+    # A dense model, or no EP: doesn't apply.
+    dense = read_signatures(snap, ttft_slo_s=TTFT_SLO, moe_ep=False, cuda_graph_max_batch=CAP)
+    assert dense.get("moe_imbalance").status == QUIET
+    # Eager mode spreads SM active by itself, and an unknown layout can't be judged.
+    eager = read_signatures(snap, ttft_slo_s=TTFT_SLO, moe_ep=True)
+    assert eager.get("moe_imbalance").status == CANT_TELL
+    assert eager.get("moe_imbalance").missing == ["cuda_graph_max_batch"]
+    unknown = read_signatures(snap, ttft_slo_s=TTFT_SLO, cuda_graph_max_batch=CAP)
+    assert unknown.get("moe_imbalance").missing == ["moe_ep"]
+
+
+def test_moe_imbalance_cant_tell_when_batches_pass_the_captured_size():
+    # Graphs on, but running p90 128 per rank is past a 64 capture: those steps ran eager.
+    snap = {**CALM, **GPU, "gpu_sm_active_spread": 0.20}
+    s = read_signatures(snap, ttft_slo_s=TTFT_SLO, moe_ep=True,
+                        cuda_graph_max_batch=64).get("moe_imbalance")
+    assert s.status == CANT_TELL and s.missing == ["cuda_graph_max_batch"]
+    assert "eager" in s.note
+    # Per rank: 128 across 2 DP ranks is 64 each, within the capture.
+    s = read_signatures(snap, ttft_slo_s=TTFT_SLO, moe_ep=True, cuda_graph_max_batch=64,
+                        data_parallel_size=2).get("moe_imbalance")
+    assert s.status == FIRED
+    # No running reading: can't check the batch against the capture.
+    no_run = {k: v for k, v in snap.items() if k != "running_p90"}
+    s = read_signatures(no_run, ttft_slo_s=TTFT_SLO, moe_ep=True,
+                        cuda_graph_max_batch=CAP).get("moe_imbalance")
+    assert s.status == CANT_TELL and s.missing == ["running_p90"]
+
+
+def test_moe_imbalance_quiet_on_even_gpus():
+    r = read_signatures({**CALM, **GPU}, ttft_slo_s=TTFT_SLO, moe_ep=True,
+                        cuda_graph_max_batch=CAP)
+    assert r.get("moe_imbalance").status == QUIET
+
+
+def test_moe_imbalance_reads_the_spread_over_busy_time():
+    def moe(spread, busy):
+        return read_signatures({**CALM, **GPU, "gpu_sm_active_spread": spread,
+                                "busy_frac": busy}, ttft_slo_s=TTFT_SLO, moe_ep=True,
+                               cuda_graph_max_batch=CAP).get("moe_imbalance")
+
+    # 0.046 / 0.9 = 0.051 while busy: fires, where the window mean alone would be quiet.
+    assert moe(0.046, 0.9).status == FIRED
+    assert moe(0.046, 1.0).status == QUIET
+    # Middle of the ramp: 0.1125 / 0.9 = 0.125, strength 0.5 (0.42 without the division).
+    assert moe(0.1125, 0.9).strength == pytest.approx(0.5)
+    # Busy half the time, a real 0.08 gap reads 0.04: can't tell, not quiet.
+    s = moe(0.04, 0.5)
+    assert s.status == CANT_TELL and s.missing == ["busy_frac"]
+    assert moe(0.0, 0.0).status == QUIET
+
+
+def test_moe_imbalance_names_an_absent_busy_share():
+    snap = {k: v for k, v in {**CALM, **GPU}.items() if k != "busy_frac"}
+    s = read_signatures(snap, ttft_slo_s=TTFT_SLO, moe_ep=True,
+                        cuda_graph_max_batch=CAP).get("moe_imbalance")
+    assert s.status == CANT_TELL and s.missing == ["busy_frac"]
+
+
+def test_moe_imbalance_without_dcgm_names_the_field():
+    r = read_signatures({**CALM, "busy_frac": 1.0}, ttft_slo_s=TTFT_SLO, moe_ep=True,
+                        cuda_graph_max_batch=CAP)
+    assert r.get("moe_imbalance").missing == ["gpu_sm_active_spread"]
+
+
+def test_host_bound_fires_when_the_gpu_idles_with_work_in_flight():
+    r = read(**{**GPU, "gpu_gr_active_mean": 0.2})
+    s = r.get("host_bound")
+    assert s.status == FIRED and s.strength == pytest.approx(1.0)
+    assert "max_cudagraph_capture_size:up" in s.motivates
+    assert read(**GPU).get("host_bound").status == QUIET
+    # Nothing ran: an idle GPU is not host bound.
+    assert read(**{**GPU, "gpu_gr_active_mean": 0.0, "busy_frac": 0.0}).get(
+        "host_bound").status == QUIET
+
+
+def test_host_bound_reads_gpu_activity_over_busy_time():
+    # Busy in 20% of ticks and fully active then: mean 0.2 is idle time, not host waits.
+    s = read(**{**GPU, "gpu_gr_active_mean": 0.2, "busy_frac": 0.2}).get("host_bound")
+    assert s.status == CANT_TELL and s.missing == ["busy_frac"]
+    # 0.47 / 0.9 = 0.52 active while busy: quiet, where the window mean alone would fire.
+    assert read(**{**GPU, "gpu_gr_active_mean": 0.47, "busy_frac": 0.9}).get(
+        "host_bound").status == QUIET
+    # Middle of the ramp: 0.315 / 0.9 = 0.35, strength 0.5 (0.62 without the division).
+    s = read(**{**GPU, "gpu_gr_active_mean": 0.315, "busy_frac": 0.9}).get("host_bound")
+    assert s.status == FIRED and s.strength == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("drop, missing", [
+    ("busy_frac", ["busy_frac"]), ("gpu_gr_active_mean", ["gpu_gr_active_mean"])])
+def test_host_bound_names_only_the_absent_input(drop, missing):
+    snap = {k: v for k, v in {**CALM, **GPU}.items() if k != drop}
+    s = read_signatures(snap, ttft_slo_s=TTFT_SLO).get("host_bound")
+    assert s.status == CANT_TELL and s.missing == missing
