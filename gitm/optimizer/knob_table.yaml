@@ -501,6 +501,7 @@ knobs:
   lossless: true
   sglang: null
   vllm: --long-prefill-token-threshold
+  default: {vllm: 0}  # 0: off; vLLM 0.31 sets it only with max_num_partial_prefills > 1
   values: [512, 2048, 8192]
 
 - concept: mixed_chunk

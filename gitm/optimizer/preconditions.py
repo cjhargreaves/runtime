@@ -187,14 +187,15 @@ _LAYOUT_KNOBS = {"tensor_parallel_size": "tp", "data_parallel_size": "dp",
 def _layout_misfit(spec: InterventionSpec, ctx: GateContext) -> str | None:
     """Why the candidate layout's weights don't fit vLLM's memory budget, or None.
 
-    The candidate is the launch layout with this lever's knob changed. Any input
-    that wasn't read makes it "can't tell", and so does a pipelined launch: PP
-    isn't in the planner's sharding model.
+    The candidate is the launch layout with this lever's knobs changed (a joint
+    candidate can move TP and DP together). Any input that wasn't read makes it
+    "can't tell", and so does a pipelined launch: PP isn't in the planner's
+    sharding model.
     """
-    field = _LAYOUT_KNOBS.get(spec.knob)
+    moves = {_LAYOUT_KNOBS[k]: v for k, v in spec.knob_values.items() if k in _LAYOUT_KNOBS}
     launch = {"tp": ctx.tensor_parallel_size, "dp": ctx.data_parallel_size,
               "ep": ctx.expert_parallel}
-    if (field is None or None in launch.values() or ctx.pipeline_parallel_size != 1
+    if (not moves or None in launch.values() or ctx.pipeline_parallel_size != 1
             or ctx.weights_per_rank is None
             or not ctx.hbm_bytes or not ctx.gpu_memory_utilization):
         return None
@@ -209,10 +210,11 @@ def _layout_misfit(spec: InterventionSpec, ctx: GateContext) -> str | None:
     now = weights(launch)
     if now is None or now > budget:
         return None
-    need = weights({**launch, field: spec.value})
+    need = weights({**launch, **moves})
     if need is None or need <= budget:
         return None
-    return (f"weights don't fit at {spec.knob}={spec.value}: {need / 1e9:.0f} GB per GPU "
+    at = ", ".join(f"{k}={v}" for k, v in spec.knob_values.items() if k in _LAYOUT_KNOBS)
+    return (f"weights don't fit at {at}: {need / 1e9:.0f} GB per GPU "
             f"over a {budget / 1e9:.0f} GB budget")
 
 
