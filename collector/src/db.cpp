@@ -172,6 +172,48 @@ std::size_t Database::close_stale_windows(std::string_view host_name, const std:
     return static_cast<std::size_t>(std::stoull(PQgetvalue(r.get(), 0, 0)));
 }
 
+namespace {
+constexpr const char* kCollectorLockClass = "1734962285";  // 0x6769746d, "gitm"
+}
+
+bool Database::try_lock_host(std::string_view host_name) {
+    const auto r = exec(conn_.get(), session_, "SELECT pg_try_advisory_lock($1::int4, hashtext($2))",
+                        {kCollectorLockClass, std::string(host_name)}, PGRES_TUPLES_OK);
+    return std::string(PQgetvalue(r.get(), 0, 0)) == "t";
+}
+
+bool Database::holds_host_lock(std::string_view host_name) {
+    try {
+        const auto r = exec(conn_.get(), session_,
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2"
+                            " AND pid = pg_backend_pid() AND classid = $1::int4::oid AND objid = hashtext($2)::oid)",
+                            {kCollectorLockClass, std::string(host_name)}, PGRES_TUPLES_OK);
+        return std::string(PQgetvalue(r.get(), 0, 0)) == "t";
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+int Database::backend_pid() {
+    const auto r = exec(conn_.get(), session_, "SELECT pg_backend_pid()", {}, PGRES_TUPLES_OK);
+    return std::stoi(PQgetvalue(r.get(), 0, 0));
+}
+
+std::optional<int> Database::lock_holder(std::string_view host_name) {
+    const auto r = exec(conn_.get(), session_,
+                        "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2 AND granted"
+                        " AND classid = $1::int4::oid AND objid = hashtext($2)::oid LIMIT 1",
+                        {kCollectorLockClass, std::string(host_name)}, PGRES_TUPLES_OK);
+    if (PQntuples(r.get()) == 0) return std::nullopt;
+    return std::stoi(PQgetvalue(r.get(), 0, 0));
+}
+
+bool Database::terminate_backend(int pid) {
+    const auto r = exec(conn_.get(), session_, "SELECT pg_terminate_backend($1::int)", {std::to_string(pid)},
+                        PGRES_TUPLES_OK);
+    return std::string(PQgetvalue(r.get(), 0, 0)) == "t";
+}
+
 std::size_t Database::count_rows(const std::string& window_id, TimePoint sample_ts) {
     const auto r = exec(conn_.get(), session_,
                         "SELECT count(*) FROM metrics WHERE window_id = $1::uuid AND sample_ts = to_timestamp($2::float8)",

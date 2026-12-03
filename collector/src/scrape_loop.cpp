@@ -56,6 +56,12 @@ void ScrapeLoop::stop() {
     writer_.join();
 }
 
+void ScrapeLoop::abort() {
+    if (!started_) return;
+    aborted_ = true;
+    stop();
+}
+
 bool ScrapeLoop::enqueue(Batch batch) {
     // Every closing batch passes here (boundary, reset, pause, stop), so each window takes the cost of
     // the ticks since the previous one closed.
@@ -295,6 +301,10 @@ void ScrapeLoop::scrape_thread() {
         if (stop_cv_.wait_until(lock, next, [this] { return stop_; })) break;
     }
 
+    if (aborted_) {  // no longer the host's collector: nothing more to scrape or write
+        self_cost_ = nullptr;
+        return;
+    }
     // Close the open window, using one last scrape if the endpoint still answers (with no engine, the
     // GPU read alone gives the closing deltas).
     const auto last_wall = prev_wall;
@@ -360,6 +370,7 @@ void ScrapeLoop::sweep(WriterState& w) {
 }
 
 bool ScrapeLoop::try_write(Batch& batch, WriterState& w) {
+    if (aborted_) return true;  // no connecting, sweeping or inserting once the host's lock is gone
     bool inserting = false;  // true while an insert's outcome is not yet known
     try {
         if (!w.db) {
@@ -479,7 +490,7 @@ void ScrapeLoop::writer_thread() {
         {
             std::unique_lock<std::mutex> lock(queue_mu_);
             queue_cv_.wait(lock, [this] { return !queue_.empty() || scrape_done_; });
-            if (queue_.empty()) break;  // scrape_done_ and drained
+            if (queue_.empty() || aborted_) break;  // scrape_done_ and drained, or dropped on abort
             draining = scrape_done_;
             batch = std::move(queue_.front());
             queue_.pop_front();
@@ -489,7 +500,7 @@ void ScrapeLoop::writer_thread() {
     }
     // One last try for closing batches still waiting; the first failure ends it, since the rest would
     // wait out the same timeout. Their windows stay open in the database for the next start's sweep.
-    if (!retry_pending(w))
+    if (!aborted_ && !retry_pending(w))
         std::fprintf(stderr, "collector: %zu window(s) could not be closed before exit; the next start closes them\n",
                      w.pending.size());
 }

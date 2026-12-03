@@ -34,7 +34,7 @@ FetchContent_MakeAvailable(Catch2 nlohmann_json)
 option(GITM_WITH_DCGM "Build the DCGM GPU source (--gpu-source dcgm)" OFF)
 
 add_library(collector_core
-    src/alias_table.cpp src/engine_detect.cpp src/prometheus_parser.cpp src/db.cpp
+    src/alias_table.cpp src/engine_detect.cpp src/prometheus_parser.cpp src/db.cpp src/host_lock.cpp
     src/aggregator.cpp src/fetcher.cpp src/scrape_loop.cpp src/options.cpp
     src/gpu_fields.cpp src/gpu_source.cpp src/gpu_rows.cpp src/self_cost.cpp src/engine_log.cpp src/log_tail.cpp src/signal_names.cpp)
 target_compile_options(collector_core PRIVATE -Wall -Wextra)

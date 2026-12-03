@@ -1,6 +1,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include "fetcher.h"
 #include "gpu_fields.h"
 #include "gpu_source.h"
+#include "host_lock.h"
 #include "log_tail.h"
 #ifdef GITM_WITH_DCGM
 #include "dcgm_gpu_source.h"
@@ -70,13 +72,30 @@ int main(int argc, char** argv) {
 
     // The database comes first: a collector with nowhere to write should stop before it probes anything.
     const std::string db_url = options->db_url;
+    // The same connection then holds the host's lock for the life of the process (see below).
+    std::unique_ptr<gitm::Database> lock_conn;
     try {
-        gitm::Database probe(db_url);
+        lock_conn = std::make_unique<gitm::Database>(db_url);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "gitm-collector: %s\n", e.what());
         if (db_url == gitm::kDefaultDbUrl)
             std::fprintf(stderr, "gitm-collector: that was the default (%s); set GITM_PG_URL or pass --db to use another\n",
                          gitm::kDefaultDbUrl);
+        return 1;
+    }
+    // One collector per host_name: a second one's stale-window sweep would move this one's open windows. Taken
+    // before anything is probed or written, so a refused start leaves the database as it was.
+    gitm::HostLock host_lock(std::move(lock_conn), options->host_name,
+                             [&db_url] { return std::make_unique<gitm::Database>(db_url); });
+    try {
+        if (!host_lock.take(std::chrono::seconds(3))) {  // a killed predecessor's lock is freed a moment later
+            std::fprintf(stderr, "gitm-collector: another collector is already running for host \"%s\"\n",
+                         options->host_name.c_str());
+            return 1;
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "gitm-collector: could not take the lock for host \"%s\": %s\n",
+                     options->host_name.c_str(), e.what());
         return 1;
     }
 
@@ -279,6 +298,44 @@ int main(int argc, char** argv) {
     loop.start();
 
     auto next_stats = std::chrono::steady_clock::now() + options->stats_interval;
+    // The lock lives on one connection, which a database restart ends while the writer reconnects without it.
+    // Its own thread checks it about once a second (HostLock::poll): take it again if it is gone, wait while our own
+    // old session still holds it, and stop only if another collector took it. A slow database can hold a check for
+    // several timeouts; on a thread of its own it does not delay the stats, and the scrape and writer threads keep
+    // running meanwhile. Only the join at shutdown waits for it.
+    std::atomic<bool> lock_lost{false};
+    std::atomic<bool> lock_watch_stop{false};
+    std::thread lock_watch([&] {
+        bool waiting_for_old_session = false;
+        while (!lock_watch_stop) {
+            for (int i = 0; i < 10 && !lock_watch_stop; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (lock_watch_stop) break;
+            switch (host_lock.poll()) {
+                case gitm::HostLock::Poll::Held:
+                    break;
+                case gitm::HostLock::Poll::Retaken:
+                    std::fprintf(stderr, "gitm-collector: took the lock for host \"%s\" again\n",
+                                 options->host_name.c_str());
+                    waiting_for_old_session = false;
+                    break;
+                case gitm::HostLock::Poll::Waiting:
+                    if (!waiting_for_old_session)
+                        std::fprintf(stderr,
+                                     "gitm-collector: lost the lock connection for host \"%s\"; waiting for the database "
+                                     "or for our old session to release it\n",
+                                     options->host_name.c_str());
+                    waiting_for_old_session = true;
+                    break;
+                case gitm::HostLock::Poll::Lost:
+                    std::fprintf(stderr, "gitm-collector: lost the lock for host \"%s\": another collector took over\n",
+                                 options->host_name.c_str());
+                    lock_lost = true;
+                    g_stop = 1;
+                    return;
+            }
+        }
+    });
+    int exit_code = 0;
     while (!g_stop) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (options->stats_interval.count() > 0 && std::chrono::steady_clock::now() >= next_stats) {
@@ -287,8 +344,17 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::fprintf(stderr, "gitm-collector: stopping, closing the open window\n");
-    loop.stop();
+    if (lock_lost) exit_code = 1;
+    if (exit_code != 0) {
+        // Another collector owns the host now: write nothing more, not even the closing batch.
+        std::fprintf(stderr, "gitm-collector: stopping without writing; open windows are left for the next start's sweep\n");
+        loop.abort();
+    } else {
+        std::fprintf(stderr, "gitm-collector: stopping, closing the open window\n");
+        loop.stop();
+    }
+    lock_watch_stop = true;
+    lock_watch.join();  // may wait out a check still talking to a slow database
     print_stats("final", loop.stats());
-    return 0;
+    return exit_code;
 }

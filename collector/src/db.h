@@ -67,7 +67,7 @@ public:
     // planned end. The coverage stays NULL, which is how a window that was never closed cleanly
     // is told from one that was. Returns how many were closed. `exclude` lists window ids that are
     // not stale because this process still has them open, so the call is safe to repeat while the
-    // process runs (on every new connection). Run one collector per host_name.
+    // process runs (on every new connection). One collector per host_name is enforced by try_lock_host.
     std::size_t close_stale_windows(std::string_view host_name, const std::vector<std::string>& exclude = {});
 
     // All rows go in one transaction: a bad row leaves nothing behind.
@@ -77,6 +77,20 @@ public:
     // that failed with the outcome unknown (the commit may have landed before the reply was lost),
     // to avoid inserting the same rows twice.
     std::size_t count_rows(const std::string& window_id, TimePoint sample_ts);
+
+    // Takes a lock on this host_name for the life of this connection (a Postgres session advisory lock: the
+    // server drops it when the connection ends, so a killed collector leaves none behind). False when
+    // another connection holds it, i.e. another collector runs under the same label. Not through a
+    // transaction-pooling proxy.
+    bool try_lock_host(std::string_view host_name);
+    // Whether this connection still holds that lock; false once the connection or its session is gone.
+    bool holds_host_lock(std::string_view host_name);
+    // This connection's server-side session id, and the id of the session holding the host's lock (none when
+    // nobody does). The second reads pg_locks, so any connection can ask it.
+    int backend_pid();
+    std::optional<int> lock_holder(std::string_view host_name);
+    // Ends another session of the same database role; true when the server accepted the request.
+    bool terminate_backend(int pid);
 
 private:
     std::unique_ptr<pg_conn, void (*)(pg_conn*)> conn_;

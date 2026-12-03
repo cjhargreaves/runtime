@@ -4,9 +4,11 @@
 
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "db.h"
 #include "db_probe.h"
+#include "host_lock.h"
 
 using namespace std::chrono_literals;
 using gitm::Database;
@@ -17,6 +19,16 @@ namespace {
 using dbtest::conninfo;
 using dbtest::kTestHost;
 using dbtest::Probe;
+
+// The server frees a session's lock a moment after its client side closes, not at once.
+bool take_within(Database& db, const std::string& host, std::chrono::milliseconds limit = 2000ms) {
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (!db.try_lock_host(host)) {
+        if (std::chrono::steady_clock::now() >= end) return false;
+        std::this_thread::sleep_for(20ms);
+    }
+    return true;
+}
 
 struct DbFixture {
     Probe probe;
@@ -357,4 +369,145 @@ TEST_CASE("a statement the server does not answer in time fails, and the connect
     REQUIRE(timed_out);
     REQUIRE(took < 2s);
     REQUIRE_FALSE(db.connected());  // the statement may still be running: the connection is not reused
+}
+
+TEST_CASE("one connection holds a host's lock; another is refused, a different host is not") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    Database second(conninfo());
+
+    REQUIRE(f.db->try_lock_host(kTestHost));
+    REQUIRE(f.db->holds_host_lock(kTestHost));
+    REQUIRE_FALSE(second.try_lock_host(kTestHost));
+    REQUIRE_FALSE(second.holds_host_lock(kTestHost));
+    REQUIRE(second.try_lock_host(kTestHost + "-other"));
+}
+
+TEST_CASE("the lock is released when its connection ends, as after a kill -9") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    auto holder = std::make_unique<Database>(conninfo());
+    REQUIRE(holder->try_lock_host(kTestHost));
+    REQUIRE_FALSE(f.db->try_lock_host(kTestHost));
+
+    holder.reset();  // the connection closes; a killed process's does too
+    REQUIRE(take_within(*f.db, kTestHost));
+
+    // Its session ended by the server (pg_terminate_backend): the holder no longer holds it, and a new one can take it.
+    Database victim(conninfo());
+    REQUIRE(victim.try_lock_host(kTestHost + "-victim"));
+    REQUIRE(f.probe.scalar("SELECT count(pg_terminate_backend(pid)) FROM pg_locks WHERE locktype='advisory' AND "
+                           "pid <> pg_backend_pid() AND objid = hashtext('" + kTestHost + "-victim')::oid") == "1");
+    REQUIRE_FALSE(victim.holds_host_lock(kTestHost + "-victim"));
+    Database next(conninfo());
+    REQUIRE(take_within(next, kTestHost + "-victim"));
+}
+
+namespace {
+std::unique_ptr<Database> open_db() { return std::make_unique<Database>(conninfo()); }
+}  // namespace
+
+TEST_CASE("the lock holder is found by its session id") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    REQUIRE_FALSE(f.db->lock_holder(kTestHost).has_value());
+    REQUIRE(f.db->try_lock_host(kTestHost));
+    Database other(conninfo());
+    REQUIRE(other.lock_holder(kTestHost) == f.db->backend_pid());
+}
+
+TEST_CASE("a lost lock connection whose session still holds the lock is waited for, not reported as a takeover") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    gitm::HostLock lock(open_db(), kTestHost, open_db, 30s);
+    REQUIRE(lock.take());
+    REQUIRE(lock.poll() == gitm::HostLock::Poll::Held);
+
+    // The client side is gone but the session lives on, as after a statement that got no answer in time.
+    auto old_session = lock.detach_connection();
+    REQUIRE(lock.poll() == gitm::HostLock::Poll::Waiting);
+    REQUIRE(lock.poll() == gitm::HostLock::Poll::Waiting);
+
+    old_session.reset();  // the server lets go
+    auto result = lock.poll();
+    for (int i = 0; i < 100 && result == gitm::HostLock::Poll::Waiting; ++i) {
+        std::this_thread::sleep_for(20ms);
+        result = lock.poll();
+    }
+    REQUIRE(result == gitm::HostLock::Poll::Retaken);
+    REQUIRE(lock.poll() == gitm::HostLock::Poll::Held);
+}
+
+TEST_CASE("a start right after a kill -9 waits for the dead process's lock; a live holder still refuses it") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    // The predecessor's connection ends while the start is already asking.
+    auto predecessor = std::make_unique<Database>(conninfo());
+    REQUIRE(predecessor->try_lock_host(kTestHost));
+    std::thread killer([&] {
+        std::this_thread::sleep_for(300ms);
+        predecessor.reset();
+    });
+    gitm::HostLock lock(open_db(), kTestHost, open_db);
+    const bool took = lock.take(3s);
+    killer.join();
+    REQUIRE(took);
+
+    // A holder that never lets go is refused once the wait is over.
+    gitm::HostLock second(open_db(), kTestHost, open_db);
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE_FALSE(second.take(500ms));
+    REQUIRE(std::chrono::steady_clock::now() - t0 >= 500ms);
+    // And with no wait it is refused at once.
+    gitm::HostLock third(open_db(), kTestHost, open_db);
+    REQUIRE_FALSE(third.take());
+}
+
+TEST_CASE("an old session that outlasts the grace is ended, and the lock is taken again") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    gitm::HostLock lock(open_db(), kTestHost, open_db, 0s);  // no grace: end it at the first look
+    REQUIRE(lock.take());
+    auto old_session = lock.detach_connection();  // still alive; kept so the test does not release it
+    auto result = lock.poll();
+    for (int i = 0; i < 100 && result == gitm::HostLock::Poll::Waiting; ++i) {
+        std::this_thread::sleep_for(20ms);
+        result = lock.poll();
+    }
+    REQUIRE(result == gitm::HostLock::Poll::Retaken);
+    REQUIRE_FALSE(old_session->holds_host_lock(kTestHost));
+}
+
+TEST_CASE("a different session holding the lock is a takeover") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    gitm::HostLock lock(open_db(), kTestHost, open_db, 30s);
+    REQUIRE(lock.take());
+    lock.detach_connection().reset();  // our session ends
+    Database other(conninfo());
+    REQUIRE(take_within(other, kTestHost));  // and another collector takes the host
+    REQUIRE(lock.poll() == gitm::HostLock::Poll::Lost);
+}
+
+TEST_CASE("an unreachable database is waited out, not a takeover") {
+    DbFixture f;
+    if (!f.db) SKIP("local Postgres not reachable");
+    bool down = false;
+    gitm::HostLock lock(open_db(), kTestHost,
+                        [&]() -> std::unique_ptr<Database> {
+                            if (down) throw std::runtime_error("db down");
+                            return open_db();
+                        },
+                        30s);
+    REQUIRE(lock.take());
+    lock.detach_connection().reset();
+    down = true;
+    REQUIRE(lock.poll() == gitm::HostLock::Poll::Waiting);
+    down = false;
+    auto result = lock.poll();
+    for (int i = 0; i < 100 && result == gitm::HostLock::Poll::Waiting; ++i) {
+        std::this_thread::sleep_for(20ms);
+        result = lock.poll();
+    }
+    REQUIRE(result == gitm::HostLock::Poll::Retaken);
 }
