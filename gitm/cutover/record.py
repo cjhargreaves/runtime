@@ -36,7 +36,25 @@ def new_run_record(
         "state": "canary",
         "node_healthy_for_window": None,
         "cutover_events": [],
+        "gain_verify": None,
     }
+
+
+def set_gain_verify(record: dict[str, Any], gain_verify: dict[str, Any]) -> dict[str, Any]:
+    """Attach the one-shot gain-verifier payload without touching cutover_events."""
+    out = dict(record)
+    out["gain_verify"] = dict(gain_verify)
+    # After a rollback error, only the cutover events establish the traffic state.
+    if gain_verify.get("rollback_error") is not None:
+        return out
+    verdict = gain_verify.get("verdict")
+    if verdict == "inconclusive":
+        out["state"] = "inconclusive"
+    elif verdict == "keep":
+        out["state"] = "promoted"
+    elif verdict == "rollback":
+        out["state"] = "rolled_back"
+    return out
 
 
 def append_cutover_event(

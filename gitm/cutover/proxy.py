@@ -15,6 +15,7 @@ fields and 422).
 import argparse
 import asyncio
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -243,9 +244,16 @@ def build_apps(state: ProxyState, client=None):
 async def serve(*, host: str, port: int, upstream: str, admin_socket: Path) -> None:
     import uvicorn
 
-    if admin_socket.exists():
+    parent = admin_socket.parent.resolve()
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = parent.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError(f"admin socket directory must be owned by the current user and private: {parent}")
+    admin_socket = parent / admin_socket.name
+    if admin_socket.is_symlink() or (admin_socket.exists() and not admin_socket.is_socket()):
+        raise ValueError(f"admin socket path is not a socket: {admin_socket}")
+    if admin_socket.is_socket():
         admin_socket.unlink()
-    admin_socket.parent.mkdir(parents=True, exist_ok=True)
     state = ProxyState(upstream)
     public, admin, http = build_apps(state)
     try:
@@ -268,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--upstream", required=True, help="Initial stable engine base URL.")
     ap.add_argument("--admin-socket", type=Path, required=True,
-                    help="Unix socket for POST /admin/upstream.")
+                    help="Unix admin socket inside an owner-only directory.")
     a = ap.parse_args(argv)
     asyncio.run(serve(host=a.host, port=a.port, upstream=a.upstream,
                       admin_socket=a.admin_socket))

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -243,9 +242,7 @@ def main(argv: list[str] | None = None) -> int:
         mode = "stub"
 
     work = Path(tempfile.mkdtemp(prefix="gitm-cutover-"))
-    sock = Path(tempfile.gettempdir()) / f"gitm-co-{os.getpid()}.sock"
-    if sock.exists():
-        sock.unlink()
+    sock = work / "admin.sock"
     health = a.health_window or write_healthy_window_stub(work / "node_health_window.json")
 
     port = a.proxy_port
