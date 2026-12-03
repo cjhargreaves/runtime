@@ -24,6 +24,7 @@ class GateContext:
     is_moe: bool | None = None
     is_mla: bool | None = None
     mixed_layers: bool | None = None
+    linear_layers: bool | None = None
     num_kv_heads: int | None = None
     mtp_layers: int | None = None
     weight_format: str | None = None

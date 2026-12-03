@@ -19,7 +19,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["ModelFacts", "attention_kinds", "facts_from_config"]
+__all__ = ["LINEAR_LAYER_FIELDS", "LINEAR_LAYER_NAMES", "ModelFacts", "attention_kinds",
+           "facts_from_config"]
 
 #: HF config keys for the routed-expert count, by family.
 _EXPERT_KEYS = ("n_routed_experts", "num_local_experts", "num_experts", "moe_num_experts")
@@ -44,6 +45,9 @@ class ModelFacts:
     #: layers, or several distinct ``layer_types``. Engines pick a backend per
     #: layer kind (vLLM 0.31: ``attention_config.backend_per_kind``).
     mixed_layers: bool | None = None
+    #: Some layers are linear attention, state space or short convolution, which keep a
+    #: fixed-size state per request beside the KV cache.
+    linear_layers: bool | None = None
     #: KV heads in the checkpoint (``num_key_value_heads``). vLLM compares this
     #: with TP for decode context parallelism on non-MLA models.
     num_kv_heads: int | None = None
@@ -102,6 +106,31 @@ def _weight_format(top: Mapping[str, Any], text: Mapping[str, Any]) -> str | Non
     return None
 
 
+#: ``layer_types`` words for a layer that isn't softmax attention (sparse and sliding-window
+#: attention are softmax).
+_LINEAR_WORDS = ("linear", "mamba", "ssm", "conv", "recurrent", "hybrid")
+#: Config fields and model names that declare such layers (the scheduler's own list, in
+#: ``gitm.scheduler.loop``).
+LINEAR_LAYER_FIELDS = ("linear_", "mamba", "ssm_", "conv_kernel", "short_conv",
+                       "attn_layer_period", "attn_layer_indices",
+                       "full_attention_interval", "hybrid_override_pattern",
+                       "layers_block_type", "block_types")
+LINEAR_LAYER_NAMES = ("mamba", "jamba", "zamba", "falcon_h1", "nemotron_h", "lfm2",
+                      "kimi_linear", "qwen3_next", "hybrid", "rwkv", "recurrent")
+
+
+def _linear_layers(*configs: Mapping[str, Any]) -> bool:
+    """Any layer is linear attention, state space or short convolution, by its config."""
+    for cfg in configs:
+        kinds = " ".join(map(str, cfg.get("layer_types") or ())).lower()
+        names = " ".join(map(str, [cfg.get("model_type"), *(cfg.get("architectures") or ())]))
+        if (any(w in kinds for w in _LINEAR_WORDS)
+                or any(str(k).lower().startswith(LINEAR_LAYER_FIELDS) for k in cfg)
+                or any(n in names.lower() for n in LINEAR_LAYER_NAMES)):
+            return True
+    return False
+
+
 def facts_from_config(cfg: Mapping[str, Any]) -> ModelFacts:
     """The model facts in an HF ``config.json``, as a dict.
 
@@ -125,6 +154,7 @@ def facts_from_config(cfg: Mapping[str, Any]) -> ModelFacts:
         is_moe=any((_pos_int(text.get(k)) or 0) > 0 for k in _EXPERT_KEYS),
         is_mla=True if text.get("kv_lora_rank") else None,
         mixed_layers=sliding or (isinstance(kinds, list) and len(set(map(str, kinds))) > 1),
+        linear_layers=_linear_layers(top, text),
         num_kv_heads=kv or None,
         mtp_layers=mtp,
         weight_format=_weight_format(top, text),
