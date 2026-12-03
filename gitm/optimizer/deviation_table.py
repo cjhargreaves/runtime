@@ -63,7 +63,7 @@ class DeviationRow:
     layer: int | None
     phase: str  # prefill | decode | unknown
     bound: str | None  # normalized BOUND_CLASSES member
-    roofline_bound: str | None  # raw compute | memory | launch
+    roofline_bound: str | None  # raw compute | memory | launch | link | latency
     bound_mixed: bool  # this op's layers disagree about what binds it
     kernels: int
     observed_ms: float

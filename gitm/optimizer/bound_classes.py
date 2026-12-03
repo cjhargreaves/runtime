@@ -3,7 +3,7 @@
     normalize_bound("launch") -> IDLE_STALL
 
 Two vocabularies describe the same idea today and neither imports the other. The
-roofline predicts a per-node ``bound`` of ``compute | memory | launch``
+roofline predicts a per-node ``bound`` of ``compute | memory | launch | link | latency``
 (:mod:`gitm.planner.roofline`), while the trace-level classifier and the headroom
 split both speak ``idle_stall | memory_bound | compute_bound``
 (:mod:`gitm.agents.autoresearch`, :mod:`gitm.optimizer.headroom`). The strings
@@ -38,16 +38,19 @@ COMPUTE_BOUND = "compute_bound"
 
 BOUND_CLASSES = (IDLE_STALL, MEMORY_BOUND, COMPUTE_BOUND)
 
-#: What the roofline emits per node (:func:`gitm.planner.roofline` sets this from
-#: whichever of t_compute / t_memory / t_launch dominates).
-ROOFLINE_BOUNDS = ("compute", "memory", "launch")
+#: What the roofline emits per node (``link`` and ``latency`` only on collectives).
+ROOFLINE_BOUNDS = ("compute", "memory", "launch", "link", "latency")
 
 #: ``launch -> idle_stall`` because both name time the GPU spent not doing the
-#: op's work. The other two are the same concept under two spellings.
+#: op's work, as does ``latency`` (a collective's fixed cost). ``link`` is data
+#: movement over the interconnect rather than HBM. The rest are the same concept
+#: under two spellings.
 _TO_CLASS = {
     "compute": COMPUTE_BOUND,
     "memory": MEMORY_BOUND,
+    "link": MEMORY_BOUND,
     "launch": IDLE_STALL,
+    "latency": IDLE_STALL,
 }
 
 

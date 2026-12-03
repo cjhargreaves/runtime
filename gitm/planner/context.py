@@ -74,6 +74,21 @@ _FALLBACK_INTERCONNECT: dict[str, float] = {
     # L40 has no NVLink — leave absent so interconnect stays 0.0 (unpriced).
 }
 
+# Measured fixed cost of one collective (alpha in alpha + bytes / bandwidth), as
+# (kind, world size, seconds), same substring keys. Measured values only: a
+# combination with no entry is uncalibrated, and the cost depends on SKU, kind
+# and world size, so do not copy one across. Method: experiments/eng250/README.md.
+_COLLECTIVE_LATENCY: dict[str, tuple[tuple[str, int, float], ...]] = {
+    # Job 574, Kimi K2.6 TP8, vLLM 0.31, CUDA-graph decode at batch 1: 7,560
+    # FlashInfer all-reduces of 14 KB on the fastest rank, median 4.96 us
+    # (p10-p90 4.67-5.22).
+    # Same job, eager decode at batch 1: 62 NCCL logits all-gathers of 573 KB on
+    # the fastest rank, median 12.38 us (p10-p90 12.22-12.67), less 1.27 us of
+    # bytes at 450 GB/s per direction.
+    "H200": (("all_reduce", 8, 5.0e-6), ("all_gather", 8, 11.1e-6)),
+}
+
+
 _FALLBACK_ARCH: dict[str, str] = {
     "GB300": "blackwell",
     "B300": "blackwell",
@@ -450,6 +465,7 @@ def hardware_spec_for(peak: HardwarePeak | None) -> HardwareSpec:
         peak_flops_fp32_per_s=quant.get("fp32", HardwareSpec.peak_flops_fp32_per_s),
         peak_mem_bw_bytes_per_s=peak.peak_bw_bytes_s,
         interconnect_bw_bytes_per_s=interconnect_bw_for_sku(peak.name),
+        collective_latency_s=_first_match(_COLLECTIVE_LATENCY, peak.name, ()),
         arch=_first_match(_ARCH, peak.name, ""),
         memory_bytes=_first_match(_MEMORY, peak.name, 0.0),
     )
