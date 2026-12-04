@@ -20,6 +20,7 @@ from gitm.optimizer.model_facts import (
     LINEAR_LAYER_NAMES,
     ModelFacts,
     facts_from_config,
+    mla_on_sglang,
 )
 from gitm.optimizer.preconditions import GateContext, _unmet, applicable
 from gitm.planner.context import (
@@ -333,6 +334,22 @@ def test_the_budget_is_the_smallest_of_the_runs_gpus(monkeypatch):
     assert pc._query_nvml_memory(8) is None
 
 
+def test_mla_on_sglang_is_sglangs_architecture_rule():
+    assert mla_on_sglang(QWEN3_8B) is False
+    assert mla_on_sglang(KIMI_K26) is True
+    # DeepSeek V4 is MLA to vLLM, MHA to SGLang 0.5.23.
+    assert mla_on_sglang(DEEPSEEK_V4_FLASH) is False
+    # Latent attention SGLang 0.5.23 doesn't list: a newer build may; can't tell.
+    assert mla_on_sglang({"architectures": ["NewLatentForCausalLM"], "kv_lora_rank": 512}) is None
+    # Pixtral is MLA only when its text model carries kv_lora_rank.
+    pixtral = {"architectures": ["PixtralForConditionalGeneration"]}
+    assert mla_on_sglang(pixtral) is False
+    assert mla_on_sglang({**pixtral, "text_config": {"kv_lora_rank": 512}}) is True
+    # DeepSeek VL2 keeps use_mla under language_config, which SGLang reads as its text config.
+    vl2 = {"architectures": ["DeepseekVL2ForCausalLM"]}
+    assert mla_on_sglang(vl2) is True
+    assert mla_on_sglang({**vl2, "language_config": {"use_mla": False}}) is False
+    assert mla_on_sglang({"unrelated": 1}) is None
 def test_the_linear_layer_markers_match_the_schedulers():
     from gitm.scheduler import loop
 

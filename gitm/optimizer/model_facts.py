@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 __all__ = ["LINEAR_LAYER_FIELDS", "LINEAR_LAYER_NAMES", "ModelFacts", "attention_kinds",
-           "facts_from_config"]
+           "facts_from_config", "mla_on_sglang"]
 
 #: HF config keys for the routed-expert count, by family.
 _EXPERT_KEYS = ("n_routed_experts", "num_local_experts", "num_experts", "moe_num_experts")
@@ -28,6 +28,25 @@ _DTYPES = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}
 #: Quant methods whose name alone gives the weight format. Any other method is
 #: read from its own fields below, or is ``None``.
 _FORMAT_BY_METHOD = {"fp8": "fp8", "mxfp4": "mxfp4"}
+#: Architectures SGLang 0.5.23 runs as MLA (srt/configs/model_config.py:1366-1542).
+_SGLANG_MLA = frozenset({
+    "DeepseekV2ForCausalLM", "DeepseekV32ForCausalLM", "DeepseekV3ForCausalLM",
+    "DeepseekV3ForCausalLMNextN", "Glm4MoeLiteForCausalLM", "Glm4MoeLiteForCausalLMNextN",
+    "GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN", "Glm5NextForConditionalGeneration",
+    "Glm5NextForConditionalGenerationNextN", "LongcatFlashForCausalLM",
+    "LongcatFlashForCausalLMNextN", "HYV4ForCausalLM", "HYV4ForCausalLMNextN",
+    "DotsVLMForCausalLM", "Dots3NoteForCausalLM", "Dots3NoteForCausalLMNextN",
+    "MistralLarge3ForCausalLM", "MistralLarge3ForCausalLMEagle",
+    "KimiK25ForConditionalGeneration", "Eagle3DeepseekV2ForCausalLM", "GigaChat35ForCausalLM",
+    "GigaChat35ForCausalLMNextN", "MiniCPM3ForCausalLM", "KimiVLForConditionalGeneration",
+    "KimiLinearForCausalLM", "KimiK3LinearForCausalLM", "KimiK3ForConditionalGeneration",
+    "BailingMoeV2_5ForCausalLM", "BailingMoeV3ForCausalLM",
+    "BailingMoeV3VLForConditionalGeneration", "SarvamMLAForCausalLM",
+})
+#: MLA on SGLang 0.5.23 only when the text config carries ``kv_lora_rank``.
+_SGLANG_MLA_IF_LATENT = frozenset({
+    "PixtralForConditionalGeneration", "BailingMoeForCausalLMNextN",
+})
 
 
 @dataclass(frozen=True)
@@ -159,6 +178,28 @@ def facts_from_config(cfg: Mapping[str, Any]) -> ModelFacts:
         mtp_layers=mtp,
         weight_format=_weight_format(top, text),
     )
+
+
+def mla_on_sglang(cfg: Mapping[str, Any]) -> bool | None:
+    """Whether SGLang 0.5.23 runs this checkpoint as MLA, from its ``architectures``.
+
+    SGLang reports no MLA field, so its own rule is its answer: a listed architecture is
+    MLA (DeepseekVL2 too, unless its ``language_config`` sets ``use_mla`` false), every
+    other is MHA. An unlisted one whose config has ``kv_lora_rank`` is ``None``: a newer
+    build may list it, and can't tell never rejects. No ``architectures`` is ``None``.
+    """
+    from gitm.planner.registry import text_config  # lazy: the planner imports the optimizer
+
+    archs = cfg.get("architectures")
+    if not isinstance(archs, list) or not archs:
+        return None
+    text = text_config(dict(cfg))
+    latent = text.get("kv_lora_rank") is not None
+    vl2_mla = (cfg.get("language_config") or {}).get("use_mla", True)
+    if (_SGLANG_MLA.intersection(archs) or (latent and _SGLANG_MLA_IF_LATENT.intersection(archs))
+            or ("DeepseekVL2ForCausalLM" in archs and vl2_mla)):
+        return True
+    return None if latent else False
 
 
 def attention_kinds(is_mla: bool | None, mixed_layers: bool | None) -> frozenset[str] | None:

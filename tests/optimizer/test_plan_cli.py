@@ -15,6 +15,7 @@ from gitm.optimizer.plan_cli import (
     main,
     parse_launch,
     resolved_backends,
+    server_info_launch,
 )
 from tests.agents.test_telemetry_snapshot import Store
 
@@ -281,6 +282,144 @@ def test_the_log_gives_the_token_budget_the_engine_chose(files, tmp_path, capsys
 ])
 def test_an_unset_graph_mode_is_the_engine_default(launch, partial, want):
     assert graph_max_batch("vllm", launch, defaults("vllm"), partial) == want
+
+
+
+#: What SGLang 0.5.23's /server_info says about the attention backend when
+#: --attention-backend isn't given: the backend it resolved, never None.
+SERVER_INFO = {"version": "0.5.23", "attention_backend": "fa3",
+               "prefill_attention_backend": None, "decode_attention_backend": None}
+
+
+def sglang_files(files, tmp_path):
+    s = overloaded_store()
+    for w in s.windows:
+        w["engine_name"] = "sglang"
+    windows = tmp_path / "windows_sglang.jsonl"
+    windows.write_text("".join(json.dumps(r) + "\n" for r in s.windows))
+    info = tmp_path / "server_info.json"
+    info.write_text(json.dumps(SERVER_INFO))
+    return {**files, "windows": str(windows), "server_info": str(info)}
+
+
+def test_qwen3_on_sglang_rejects_mla_backends_and_skips_its_own_pick(files, tmp_path, capsys):
+    f = sglang_files(files, tmp_path)
+    assert main(args(f, "--server-info", f["server_info"], "--json")) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["engine"] == "sglang"
+    assert out["is_mla"] is False and out["mla_source"] == "SGLang 0.5.23 architecture list"
+    why = {r["name"]: r["why"] for r in out["rejected"]}
+    assert "attention_kinds" in why["attention_backend=FLASHMLA"]
+    assert "attention_kinds" in why["attention_backend=TRITON_MLA"]
+    assert "no-op" in why["attention_backend=FLASH_ATTN"]  # SGLang's fa3
+    assert out["resolved"] == {"attention_backend": "fa3"}
+    ab_names = [ab["name"] for ab in out["abs"]]
+    assert "attention_backend=FLASHINFER" in ab_names
+    assert "attention_backend=FLASH_ATTN" not in ab_names
+
+
+def test_use_mla_still_wins_on_sglang(files, tmp_path, capsys):
+    f = sglang_files(files, tmp_path)
+    assert main(args(f, "--server-info", f["server_info"], "--use-mla", "true", "--json")) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["is_mla"] is True and out["mla_source"] == "--use-mla"
+
+
+@pytest.mark.parametrize(("mla", "own", "other"), [
+    ((), "TRITON_ATTN", "TRITON_MLA"),
+    (("--use-mla", "true"), "TRITON_MLA", "TRITON_ATTN"),
+])
+def test_sglangs_triton_pick_is_skipped_once_mla_is_known(files, tmp_path, capsys, mla, own,
+                                                          other):
+    # SGLang spells both Triton backends "triton"; MLA says which one it runs.
+    f = sglang_files(files, tmp_path)
+    (tmp_path / "server_info.json").write_text(
+        json.dumps({**SERVER_INFO, "attention_backend": "triton"}))
+    assert main(args(f, "--server-info", f["server_info"], *mla, "--json")) == 0
+    out = json.loads(capsys.readouterr().out)
+    why = {r["name"]: r["why"] for r in out["rejected"]}
+    assert "no-op" in why[f"attention_backend={own}"]
+    assert "attention_kinds" in why[f"attention_backend={other}"]
+
+
+def test_each_engine_reads_only_its_own_report(files, tmp_path, capsys):
+    # vLLM's backend regex also matches SGLang's "Using hybrid attention backend ..." line,
+    # which would read as "not MLA" on an MLA model. Each source is for one engine.
+    f = sglang_files(files, tmp_path)
+    assert main(args(f, "--engine-log", files["log"])) == 2
+    assert "--server-info" in capsys.readouterr().err
+    assert main(args(files, "--server-info", f["server_info"])) == 2
+    assert "--engine-log" in capsys.readouterr().err
+
+
+#: The fields the plan reads of a real /get_server_info (SGLang 0.5.23, Kimi K2.6 at TP 8).
+KIMI_INFO = {
+    "version": "0.5.23", "model_path": "moonshotai/Kimi-K2.6", "tp_size": 8, "dp_size": 1,
+    "pp_size": 1, "ep_size": 1, "attn_dp_size": 1, "attention_backend": "fa3",
+    "chunked_prefill_size": 8192, "mem_fraction_static": 0.8060263867187499,
+    "max_running_requests": None, "schedule_policy": "fcfs", "speculative_algorithm": None,
+    "cuda_graph_max_bs_decode": None, "cuda_graph_config": {"decode": {"max_bs": 512}},
+    "internal_states": [{"effective_max_running_requests_per_dp": 2048}]}
+
+
+def test_server_info_gives_the_resolved_launch():
+    launch = server_info_launch(KIMI_INFO)
+    assert launch["attention_backend"] == "fa3"
+    assert launch["max_num_batched_tokens"] == 8192
+    assert launch["gpu_memory_utilization"] == pytest.approx(0.806, abs=1e-3)
+    assert launch["max_num_seqs"] == 2048
+    assert launch["max_cudagraph_capture_size"] == 512
+    assert launch["enable_expert_parallel"] is False
+    assert launch["tensor_parallel_size"] == 8
+    assert server_info_launch({}) == {}
+
+
+def test_the_running_cap_is_the_one_in_force_not_the_flag():
+    info = {**KIMI_INFO, "max_running_requests": 4096,
+            "internal_states": [{"effective_max_running_requests_per_dp": 48}]}
+    assert server_info_launch(info)["max_num_seqs"] == 48
+
+
+def test_server_info_under_attention_dp_is_put_back_to_the_flags():
+    # Flags 8192 / 1.0 resolve to 2048 / 0.3 at attention DP 4, and the cap is per rank.
+    launch = server_info_launch({**KIMI_INFO, "attn_dp_size": 4, "chunked_prefill_size": 2048,
+                                 "schedule_conservativeness": 0.3})
+    assert launch["max_num_batched_tokens"] == 8192
+    assert launch["schedule_conservativeness"] == 1.0
+    assert launch["max_num_seqs"] == 8192
+    off = server_info_launch({**KIMI_INFO, "attn_dp_size": 4, "chunked_prefill_size": -1})
+    assert off["max_num_batched_tokens"] == -1
+
+
+def test_server_info_tells_the_checkpoints_mtp_head_from_a_draft_model():
+    spec = {**KIMI_INFO, "speculative_algorithm": "EAGLE", "speculative_draft_model_path": None}
+    assert server_info_launch(spec)["speculative_method"] == "EAGLE"
+    spec["speculative_draft_model_path"] = "some/draft"
+    assert server_info_launch(spec)["speculative_method"] != "EAGLE"
+
+
+def test_server_info_reads_graphs_off():
+    off = {**KIMI_INFO, "cuda_graph_config": {"decode": {"backend": "disabled", "max_bs": 512}}}
+    assert server_info_launch(off)["max_cudagraph_capture_size"] is None
+
+
+def test_a_plan_steps_from_the_values_the_server_runs(files, tmp_path, capsys):
+    f = sglang_files(files, tmp_path)
+    (tmp_path / "server_info.json").write_text(json.dumps({**KIMI_INFO, "tp_size": 1}))
+    base = [a for a in args(f, "--json") if not a.startswith("--launch=")]
+
+    def planned(*extra):
+        assert main([*base, *extra]) == 0
+        return {a["name"] for a in json.loads(capsys.readouterr().out)["abs"]}
+
+    stepped = {"max_num_batched_tokens=4096", "max_num_seqs=1024"}
+    assert not stepped & planned()
+    with_info = planned("--server-info", f["server_info"])
+    assert stepped <= with_info
+    # A --launch value wins over the server's.
+    assert "attention_backend=FLASH_ATTN" not in with_info
+    assert "attention_backend=FLASH_ATTN" in planned(
+        "--server-info", f["server_info"], "--launch", "attention_backend=flashinfer")
 
 
 @pytest.mark.parametrize("launch, partial, want", [

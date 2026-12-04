@@ -14,7 +14,7 @@ usage::
         --model-config config.json --gpus 8 --gpu-sku "NVIDIA H200" \\
         --ttft-slo 1.259 --tpot-slo 0.0316 --offered-rate 16 \\
         --launch tensor_parallel_size=1 --launch data_parallel_size=8 \\
-        --engine-log engine.log [--json]
+        --engine-log engine.log [--json]    # SGLang: --server-info server_info.json
 
 **Rows.** ``--metrics`` and ``--windows`` are JSON lines, one row of the collector's
 ``metrics`` and ``windows`` tables each (ENG-83), for example from psql::
@@ -31,11 +31,18 @@ off; ``null`` is unset). With ``--partial-launch`` a knob left out
 is "can't tell" instead (its parent and no-op checks pass). TP, DP, PP, EP and
 ``gpu_memory_utilization`` also set the layout the filter's weight-fit check prices.
 
-**Engine log.** ``--engine-log`` reads which attention backend the engine resolved ``auto``
-to (vLLM 0.31: "Using FLASH_ATTN attention backend out of potential backends: [...]"), so
-the order doesn't spend an A/B on the engine's own pick. The same line answers
-MLA when ``--use-mla`` isn't given: an MLA backend means MLA, any other means not.
-``config.json`` alone can't say "not MLA" for most models.
+**Engine's own pick.** The order shouldn't spend an A/B on the attention backend the engine
+resolved ``auto`` to. On vLLM, ``--engine-log`` reads it (vLLM 0.31: "Using FLASH_ATTN
+attention backend out of potential backends: [...]"), and the same line answers MLA when
+``--use-mla`` isn't given: an MLA backend means MLA, any other means not. On SGLang,
+``--server-info`` reads it from ``/server_info`` saved as JSON (``curl -s
+localhost:30000/server_info``), with every other arg in the table as SGLang resolved it:
+chunk size, memory fraction, the running-request cap in force. A numeric knob needs its
+launch value to take a step, so without them those knobs are unplanned. A ``--launch`` value
+wins. SGLang's backend names serve MLA and MHA alike, and it
+reports no MLA field, so MLA is SGLang 0.5.23's own architecture rule applied to
+``config.json`` (``model_facts.mla_on_sglang``). ``config.json`` alone can't say "not MLA"
+for most models.
 
 **GPU memory.** Weight fit needs per-GPU memory: ``--hbm-gb``, else NVML on this host,
 else the SKU's table value. The output says which.
@@ -51,7 +58,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,11 +67,13 @@ from typing import Any
 from gitm.agents.signatures import read_signatures
 from gitm.agents.telemetry_snapshot import snapshot
 from gitm.optimizer.knob_table import candidates, defaults, load_table
+from gitm.optimizer.model_facts import mla_on_sglang
 from gitm.optimizer.offline_plan import Plan, format_plan, plan_pass
 
-__all__ = ["build_plan", "main", "mla_from_backends", "parse_launch", "resolved_backends"]
+__all__ = ["build_plan", "main", "mla_from_backends", "parse_launch", "resolved_backends",
+           "server_info_launch"]
 
-#: vLLM's line for the attention backend it picked. SGLang's isn't read yet.
+#: vLLM's line for the attention backend it picked.
 _ATTN_LINE = re.compile(r"Using (\S+) attention backend")
 #: vLLM's engine-config line carries the CUDA-graph capture size it computed (it depends
 #: on max_num_seqs), which no table default can.
@@ -117,6 +126,43 @@ def resolved_backends(log_text: str) -> dict[str, Any]:
         found = line.findall(log_text)
         if found:
             out[key] = int(found[-1])
+    return out
+
+
+def server_info_launch(info: Mapping[str, Any]) -> dict[str, Any]:
+    """SGLang's ``/server_info`` as a launch, by the knob table's concept names.
+
+    Each arg is a field named like its flag (``--dp-size`` -> ``dp_size``), in the value
+    SGLang resolved. Where that isn't what the flag would be, it's put back: EP is a size
+    there and on/off here; the running-request cap and prefill chunk are per attention-DP
+    rank, and attention DP scales conservativeness by 0.3.
+
+    The running-request cap is the one in force, which can be far under the flag: SGLang
+    0.5.23 lowers it to what the KV and (on a hybrid model) state pools hold.
+    """
+    fields = {r["concept"]: r["sglang"].lstrip("-").replace("-", "_")
+              for r in load_table() if r["sglang"]}
+    out = {concept: info[key] for concept, key in fields.items() if key in info}
+    if isinstance(info.get("ep_size"), int):
+        out["enable_expert_parallel"] = info["ep_size"] > 1
+    attn_dp = info.get("attn_dp_size") or 1
+    cap = (info.get("internal_states") or [{}])[0].get("effective_max_running_requests_per_dp")
+    if isinstance(cap, int) and cap > 0:
+        out["max_num_seqs"] = cap * attn_dp
+    if attn_dp > 1:
+        if (out.get("max_num_batched_tokens") or 0) > 0:  # -1 is chunking off
+            out["max_num_batched_tokens"] *= attn_dp
+        if isinstance(out.get("schedule_conservativeness"), int | float):
+            out["schedule_conservativeness"] = round(out["schedule_conservativeness"] / 0.3, 6)
+    # The checkpoint's own MTP head reads back as EAGLE, and so does a draft model, which the
+    # table doesn't have.
+    if (out.get("speculative_method") == "EAGLE"
+            and info.get("speculative_draft_model_path") not in (None, info.get("model_path"))):
+        out["speculative_method"] = "EAGLE with a draft model"
+    decode = (info.get("cuda_graph_config") or {}).get("decode") or {}
+    if decode:  # SGLang fills max_bs even with graphs off
+        out["max_cudagraph_capture_size"] = (
+            None if decode.get("backend") == "disabled" else decode.get("max_bs"))
     return out
 
 
@@ -202,6 +248,7 @@ def build_plan(
     hbm_bytes: float | None = None,
     use_mla: bool | None = None,
     engine_log: str | None = None,
+    server_info: Mapping[str, Any] | None = None,
     partial_launch: bool = False,
 ) -> dict[str, Any]:
     """The plan and everything it was made from, as one dict (``plan`` is a ``Plan``)."""
@@ -212,15 +259,27 @@ def build_plan(
     engine = snap.engine
     launch = dict(launch) if partial_launch else {
         **{r["concept"]: None for r in load_table()}, **launch}
-    resolved = resolved_backends(engine_log) if engine_log else {}
+    if engine_log and engine != "vllm":
+        raise ValueError(f"--engine-log reads vLLM's log; on {engine}, pass --server-info")
+    if server_info is not None and engine != "sglang":
+        raise ValueError(f"--server-info is SGLang's; on {engine}, pass --engine-log")
+    resolved = (resolved_backends(engine_log) if engine_log
+                else server_info_launch(server_info) if server_info is not None else {})
     mla_source = "--use-mla" if use_mla is not None else "config.json"
     if use_mla is None and engine_log:
         use_mla = mla_from_backends(engine_log)
         if use_mla is not None:
             mla_source = "engine log"
+    if use_mla is None and engine == "sglang":
+        use_mla = mla_on_sglang(model_config)
+        if use_mla is not None:
+            mla_source = "SGLang 0.5.23 architecture list"
     for k, v in resolved.items():
         if launch.get(k) in (None, "auto"):
             launch[k] = v
+    # SGLang spells both Triton backends "triton"; MLA says which one it runs.
+    if engine == "sglang" and launch.get("attention_backend") == "triton" and use_mla is not None:
+        launch["attention_backend"] = "TRITON_MLA" if use_mla else "TRITON_ATTN"
     # The layout the weight-fit check prices. In a complete launch an unset layout knob is
     # the engine's default; in a partial one it's unknown, so the checks that read it
     # (TP >= 2 for DCP, weight fit) can't tell instead of assuming TP 1.
@@ -308,7 +367,8 @@ def _as_text(out: dict[str, Any]) -> str:
     lines = [f"ranking commit: {out['commit'] or 'unknown'}",
              f"GPU: {out['sku']}, memory {out['hbm_bytes'] / 1e9:.0f} GB ({out['hbm_source']})"
              if out["hbm_bytes"] else f"GPU: {out['sku']}, memory {out['hbm_source']}",
-             "resolved auto: " + (", ".join(f"{k}={v}" for k, v in out["resolved"].items())
+             "resolved auto: " + (", ".join(f"{k}={v}" for k, v in out["resolved"].items()
+                                       if v is not None)
                                   or "none read"),
              "MLA: " + ("can't tell" if out["is_mla"] is None else str(out["is_mla"]))
              + f" (from {out['mla_source']})",
@@ -339,7 +399,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--launch", action="append", default=[], metavar="KNOB=VALUE")
     ap.add_argument("--use-mla", choices=("true", "false"),
                     help="the engine's own MLA answer, where known")
-    ap.add_argument("--engine-log", help="engine log, to read what auto resolved to")
+    ap.add_argument("--engine-log", help="vLLM's log, to read what auto resolved to")
+    ap.add_argument("--server-info", help="SGLang's /server_info JSON, to read the same")
     ap.add_argument("--partial-launch", action="store_true",
                     help="a knob left out of --launch is can't tell, not the default")
     ap.add_argument("--json", action="store_true", help="print the plan as JSON")
@@ -353,6 +414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             hbm_bytes=a.hbm_gb * 1e9 if a.hbm_gb else None,
             use_mla=None if a.use_mla is None else a.use_mla == "true",
             engine_log=Path(a.engine_log).read_text(errors="replace") if a.engine_log else None,
+            server_info=json.loads(Path(a.server_info).read_text()) if a.server_info else None,
             partial_launch=a.partial_launch)
     except (OSError, ValueError) as e:
         print(f"plan_cli: {e}", file=sys.stderr)
