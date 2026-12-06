@@ -786,6 +786,12 @@ def main(argv: list[str] | None = None) -> int:
 
         return inventory_main(argv[1:])
 
+    # `offline` owns its parser: the six MVP stages (ENG-73), gitm.offline.
+    if argv[:1] == ["offline"]:
+        from gitm.offline.cli import main as offline_main
+
+        return offline_main(argv[1:])
+
     args = _parser().parse_args(argv)
 
     if args.version:

@@ -14,6 +14,7 @@ guard reports *no-data* rather than fabricating results.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import socket
 import time
@@ -815,6 +816,14 @@ def _sglang_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     (unset: SGLang picks), GITM_SGLANG_PROMPTS (256) x GITM_SGLANG_MAX_TOKENS (512),
     GITM_SGLANG_LOG_DIR (the working directory) for the server logs.
     GITM_SGLANG_TRUST_REMOTE_CODE=1 lets the server run the model repo's own code.
+    GITM_SGLANG_REVISION  the checkpoint revision (main).
+    GITM_SGLANG_LAUNCH_JSON  the deployment's launch settings, a JSON object by SGLang's
+                          own server-argument names, e.g. {"chunked_prefill_size": 8192}.
+                          A setting the loop tunes becomes the baseline of that lever;
+                          any other is passed to the server as its flag.
+    GITM_SGLANG_TRAFFIC   "<source>:<path>", as GITM_VLLM_TRAFFIC: replay up to
+                          GITM_SGLANG_PROMPTS requests of a production trace instead
+                          of the synthetic batch.
     GITM_BUILD_TIMEOUT_S and GITM_DECODE_TIMEOUT_S work as for vllm-decode.
     """
     from gitm.engines.interface import Batch
@@ -826,14 +835,41 @@ def _sglang_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
     n_prompts = int(os.environ.get("GITM_SGLANG_PROMPTS", "256"))
     max_tokens = int(os.environ.get("GITM_SGLANG_MAX_TOKENS", "512"))
     mem_fraction = os.environ.get("GITM_SGLANG_MEM_FRACTION")
+    base, extra_args = _sglang_launch(os.environ.get("GITM_SGLANG_LAUNCH_JSON"))
     kind = SGLangKind(model=model, tp=int(os.environ.get("GITM_SGLANG_TP", "1")),
+                      revision=os.environ.get("GITM_SGLANG_REVISION") or "main",
+                      base=base, extra_args=extra_args,
                       mem_fraction_static=float(mem_fraction) if mem_fraction else None,
                       trust_remote_code=os.environ.get("GITM_SGLANG_TRUST_REMOTE_CODE") == "1",
                       ready_timeout_s=_timeout_s("GITM_BUILD_TIMEOUT_S", 3600.0) or float("inf"),
                       decode_timeout_s=_timeout_s("GITM_DECODE_TIMEOUT_S", 1800.0),
                       log_dir=Path(os.environ.get("GITM_SGLANG_LOG_DIR", ".")))
-    decode = Batch(prompts=[f"Benchmark decode prompt {i}." for i in range(n_prompts)],
-                   output_tokens=[max_tokens] * n_prompts)
+    engine = kind.launch(kind.base_config(), traced=True)
+    traffic = os.environ.get("GITM_SGLANG_TRAFFIC")
+    traffic_summary: dict[str, Any] | None = None
+    if traffic:
+        # The same trace replay as vllm-decode's GITM_VLLM_TRAFFIC: each request's own
+        # lengths and prefix-block chain, generated to exactly its length.
+        from gitm.traffic.offline import load_batch
+
+        try:
+            vocab_size, max_model_len = _sglang_limits(engine)
+            batch = load_batch(traffic, n=n_prompts, vocab_size=vocab_size,
+                               max_model_len=max_model_len)
+            if not batch.output_tokens:
+                raise RuntimeError(f"GITM_SGLANG_TRAFFIC={traffic}: no usable request "
+                                   f"(skipped {batch.skipped}) within the context of {max_model_len}")
+        except BaseException:
+            engine.stop()
+            raise
+        traffic_summary = batch.summary()
+        warnings.warn(f"gitm: sglang-decode traffic from {traffic}: {traffic_summary}",
+                      RuntimeWarning, stacklevel=2)
+        decode = Batch(prompts=batch.prompt_token_ids, output_tokens=batch.output_tokens,
+                       ignore_eos=True)
+    else:
+        decode = Batch(prompts=[f"Benchmark decode prompt {i}." for i in range(n_prompts)],
+                       output_tokens=[max_tokens] * n_prompts)
 
     def run() -> dict[str, Any]:
         active = run.engine
@@ -843,15 +879,72 @@ def _sglang_decode_factory(cfg: LoopConfig) -> WorkloadRunner:
             "prompts": len(decode.prompts),
             "generated_tokens": result.tokens,
             "model": model,
-            "traffic": None,
+            "traffic": traffic_summary,
             "requests": list(result.requests),
         }
 
-    run.engine = kind.launch(kind.base_config(), traced=True)
+    run.engine = engine
     run.kind = kind
     run.batch = decode
     run.workload_id = "sglang-decode"
     return run
+
+
+def _sglang_launch(spec: str | None) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Split a deployment's SGLang launch settings into lever baselines and other flags.
+
+    A setting whose flag a lever owns (``chunked_prefill_size`` is the
+    ``max_num_batched_tokens`` lever) goes into the base config under the knob's name, so
+    the launch passes it and every candidate inherits it; SGLangKind refuses those flags in
+    ``extra_args``. Any other setting is passed as SGLang's adapter passes it
+    (:func:`~gitm.engines.sglang_args._flag_args`): a mapping as one JSON argument, a
+    list as one argument per item, ``true`` as a bare flag. ``false`` leaves it off.
+    """
+    from gitm.engines.sglang import SGLANG_FLAGS
+    from gitm.engines.sglang_args import _flag_args
+
+    if not spec:
+        return {}, ()
+    settings = json.loads(spec)
+    if not isinstance(settings, dict):
+        raise RuntimeError(f"GITM_SGLANG_LAUNCH_JSON must be a JSON object, got {spec!r}")
+    knob_of = {flag: knob for knob, flag in SGLANG_FLAGS.items()}
+    base: dict[str, Any] = {}
+    extra: list[str] = []
+    for name, value in settings.items():
+        key = str(name).lstrip("-").replace("-", "_")
+        flag = "--" + key.replace("_", "-")
+        if flag == "--revision":
+            raise RuntimeError("set the revision with GITM_SGLANG_REVISION, not the launch settings")
+        if flag in knob_of:
+            base[knob_of[flag]] = value
+        elif value is not False:
+            extra += _flag_args(key, value)
+    return base, tuple(extra)
+
+
+def _sglang_limits(engine: Any) -> tuple[int, int | None]:
+    """The vocabulary to draw prompt ids from and the context limit, from the SGLang server.
+
+    Both come from the server itself: the checkpoint config it loaded (a multimodal
+    checkpoint keeps them under ``text_config``) and the context length it serves.
+    """
+    config = engine.model_config()
+    text = config.get("text_config") or {}
+    vocab = config.get("vocab_size") or text.get("vocab_size")
+    if not isinstance(vocab, int):
+        raise RuntimeError("sglang-decode traffic: the model config has no vocab_size")
+    info = _sglang_server_info(engine)
+    limit = info.get("context_length")
+    if not isinstance(limit, int):
+        limit = config.get("max_position_embeddings") or text.get("max_position_embeddings")
+    return vocab, limit if isinstance(limit, int) else None
+
+
+def _sglang_server_info(engine: Any) -> dict:
+    from gitm.engines.sglang import _get_json
+
+    return _get_json(f"{engine.base_url}/get_server_info")
 
 
 def _cold_prefix_cache(llm: Any) -> None:

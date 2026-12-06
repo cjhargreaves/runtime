@@ -1,0 +1,31 @@
+# gitm offline run --config examples/offline/qwen3-vllm-lab.yaml
+#
+# The vLLM engineering control (ENG-71, Nov 20): the same lab deployment under
+# vLLM 0.31, which the search stage runs today through the existing loop. The
+# installed vLLM must be the version named here.
+
+target:
+  engine: vllm
+  version: 0.31.0
+  model: Qwen/Qwen3.8-27B
+  revision: 37561816e66b5b9153b1b64c10968c18c1e6f4a0
+  gpus: 1
+  launch_args: {}            # vLLM's defaults
+
+traffic:
+  trace: mooncake:~/traces/toolagent_trace.jsonl
+
+# slo:
+#   ttft_s: 2.0
+#   tpot_s: 0.050
+
+objective: goodput
+
+search:
+  budget: 4h
+  # n-gram speculative decoding is emitted as a flag vLLM rejects.
+  skip_levers: ["speculative*"]
+  requests: 256
+
+apply:
+  restart_allowed: true

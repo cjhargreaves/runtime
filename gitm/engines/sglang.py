@@ -223,9 +223,12 @@ class SGLangKind:
     log_dir: Path = Path(".")
     name: str = "sglang"
     metric_keys: Mapping[str, str] = field(default_factory=lambda: dict(SGLANG_METRIC_KEYS))
+    #: The deployment's own lever values, by knob name: the baseline every candidate
+    #: changes one thing on top of (as VLLMKind.base).
+    base: Mapping[str, Any] = field(default_factory=dict)
 
     def base_config(self) -> Mapping[str, Any]:
-        return {}
+        return dict(self.base)
 
     def knob(self, name: str) -> Knob | None:
         return Knob(name=name, default=None) if name in SGLANG_FLAGS else None
