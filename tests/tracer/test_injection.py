@@ -255,6 +255,17 @@ def test_arm_marker_is_not_mistaken_for_a_shard(run_env):
     assert not injection.arm_path().exists()
 
 
+def test_a_finished_captures_shards_are_found_from_its_base(tmp_path, monkeypatch):
+    """A reader of a capture folder has no $GITM_TRACE_OUT; the base is the merged file."""
+    monkeypatch.delenv(injection.ENV_OUT, raising=False)
+    base = tmp_path / "trace.jsonl"
+    for name in ("trace.jsonl.111", "trace.jsonl.222", "trace.jsonl.arm", "other.jsonl.333"):
+        (tmp_path / name).write_text("")
+
+    assert injection.shard_paths(base) == [tmp_path / "trace.jsonl.111",
+                                           tmp_path / "trace.jsonl.222"]
+
+
 def test_clear_shards_prevents_a_stale_run_bleeding_into_this_one(run_env):
     run_env.with_name(run_env.name + ".111").write_text(_kernel("last_run", 10, 20) + "\n")
 

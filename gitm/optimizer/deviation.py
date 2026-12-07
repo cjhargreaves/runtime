@@ -189,8 +189,17 @@ _OP_RULES: dict[str, tuple[str, ...]] = {
 
 #: Tested before :data:`_OP_RULES`, whose "moe" needle would claim AITER's
 #: `moe_smooth_per_token_scaled_quant_kernel` as an expert GEMM.
+#:
+#: The same needle claimed two kernels on K2.6 / vLLM 0.31 (job 678, ENG-103):
+#: Inductor's residual-add + RMSNorm fused into the MoE block, named
+#: `triton_red_fused_fused_add_rms_norm_moe_forward_*`, and the routing top-k
+#: `vllm::moe::single_group_topk`. Together 3.1% of what was charged to
+#: moe_routed. With the norm counted as a norm, rms_norm's launches come to one
+#: per graph node per step (0.51 before), so the norm half was missing, not extra.
 _EARLY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("act_quant", ("smooth_per_token_scaled_quant", "moe_smooth")),
+    ("rms_norm", ("add_rms_norm",)),
+    ("moe_router", ("group_topk",)),
 )
 
 
