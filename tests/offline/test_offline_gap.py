@@ -14,6 +14,7 @@ import pytest
 from gitm.offline import config, gap, pipeline
 from gitm.offline.pipeline import PipelineConfig
 from gitm.offline.stages import BLOCKED, FAILED, OK, SKIPPED
+from gitm.telemetry.calibration import config_hash
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "traffic"
 MOONCAKE = FIXTURES / "mooncake_slice.jsonl"
@@ -120,6 +121,21 @@ def test_a_manifest_for_something_else_is_blocked(tmp_path, target, chip):
                 fetch=Fetch(snapshot()))
     assert (r.status, r.issue) == (BLOCKED, "ENG-238")
     assert "no prefill ceiling" in r.note
+
+
+def test_the_checked_in_manifest_matches_the_run_it_was_derived_for():
+    """Against the real file, not one built from baseline_config: its config has a
+    traffic field, so the offline config has to carry it too."""
+    root = Path(__file__).resolve().parents[2]
+    m = json.loads((root / "deploy/collector/calibration/eng238_qwen3_8b_512x32.json").read_text())
+    c = m["config"]
+    kwargs = {k: v for k, v in c["engine_kwargs"].items() if k != "tensor_parallel_size"}
+    cfg = _cfg(target={"engine": c["engine"], "version": c["engine_version"], "model": c["model"],
+                       "revision": c["hf_revision"], "chip": m["chip"], "launch_args": kwargs},
+               gap={"ceiling_traffic": c["traffic"]})
+    assert config_hash(gap.record(cfg, "run1")["baseline_config"]) == config_hash(c)
+    cfg.gap.ceiling_traffic = None
+    assert config_hash(gap.record(cfg, "run1")["baseline_config"]) != config_hash(c)
 
 
 def test_windows_from_another_endpoint_fail_the_stage(tmp_path):

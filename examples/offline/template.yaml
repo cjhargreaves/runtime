@@ -43,6 +43,8 @@ traffic:
 # GPU count. With none that matches, the gap stage is blocked and says so.
 # gap:
 #   ceilings: []             # paths, e.g. [../../deploy/collector/calibration/<manifest>.json]
+#   ceiling_traffic:         # config.traffic, copied from the manifest; needed when it has one.
+#                            # The telemetry window must have served this same traffic
 
 # --- What a winner has to meet (optional) -----------------------------------
 # P99 limits in seconds, both or neither. Leave out and the run is judged

@@ -43,16 +43,21 @@ SGLANG_ISSUE = "ENG-244"
 Fetch = Callable[[str, str], dict[str, Any]]
 
 
-def baseline_config(target: Target) -> dict[str, Any]:
-    """The target as the config a ceiling manifest is matched on."""
+def baseline_config(target: Target, ceiling_traffic: str | None = None) -> dict[str, Any]:
+    """The target, and the ceiling's traffic if given, as the config a ceiling manifest
+    is matched on."""
     kwargs: dict[str, Any] = {"tensor_parallel_size": target.gpus} if target.engine == "vllm" else {}
-    return {"model": target.model, "hf_revision": target.revision, "engine": target.engine,
-            "engine_version": target.version, "engine_kwargs": kwargs | dict(target.launch_args)}
+    config = {"model": target.model, "hf_revision": target.revision, "engine": target.engine,
+              "engine_version": target.version, "engine_kwargs": kwargs | dict(target.launch_args)}
+    if ceiling_traffic:
+        config["traffic"] = ceiling_traffic
+    return config
 
 
 def record(cfg: OfflineConfig, run_id: str) -> dict[str, Any]:
     t = cfg.target
-    return {"run_id": run_id, "state": "baseline", "baseline_config": baseline_config(t),
+    return {"run_id": run_id, "state": "baseline",
+            "baseline_config": baseline_config(t, cfg.gap.ceiling_traffic),
             "window_ids": [], "gitm.gpu": {"name": t.chip, "count": t.gpus}}
 
 

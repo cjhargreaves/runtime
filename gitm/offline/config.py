@@ -146,6 +146,9 @@ class Gap(_Section):
     #: Planner ceiling manifests (``deploy/collector/calibration/``). Each applies only to
     #: the same config, chip and GPU count. Relative to this file; ``~`` is expanded.
     ceilings: list[str] = Field(default_factory=list)
+    #: The manifest's ``config.traffic``, copied as is: the traffic its ceiling was computed
+    #: for. Only the text is compared, so the window must have served that traffic.
+    ceiling_traffic: str | None = None
 
     @field_validator("ceilings")
     @classmethod
