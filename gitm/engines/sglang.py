@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -50,6 +51,48 @@ SGLANG_METRIC_KEYS: dict[str, str] = {
 }
 
 RETRACTED_NOW = "sglang:num_retracted_reqs"
+
+STATE_CACHE_FLAG = "--max-mamba-cache-size"
+STATE_CAP_LINE = re.compile(r"capped to (\d+) by the mamba state cache "
+                            r"\(max_mamba_cache_size=\d+, (\d+) state slots per request\)")
+STATE_POOL_LINE = re.compile(r"Mamba Cache is allocated\. max_mamba_cache_size: (\d+), "
+                             r"conv_state size: ([\d.]+)GB, ssm_state size: ([\d.]+)GB")
+
+
+@dataclass(frozen=True)
+class StateCache:
+    slots: int
+    gb: float
+    slots_per_request: int | None = None
+    running_cap: int | None = None
+
+    @property
+    def gb_per_slot(self) -> float:
+        return self.gb / (self.slots + 1)
+
+
+def state_cache_from_log(text: str) -> StateCache | None:
+    pools = STATE_POOL_LINE.findall(text)
+    if not pools:
+        return None
+    slots, conv_gb, ssm_gb = pools[-1]
+    cap = STATE_CAP_LINE.search(text)
+    return StateCache(slots=int(slots), gb=float(conv_gb) + float(ssm_gb),
+                      slots_per_request=int(cap.group(2)) if cap else None,
+                      running_cap=int(cap.group(1)) if cap else None)
+
+
+def without_flag(args: Sequence[str], flag: str) -> list[str]:
+    kept: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == flag:
+            skip = True
+        elif not arg.startswith(f"{flag}="):
+            kept.append(arg)
+    return kept
 
 
 GROUP_EXIT_TIMEOUT_S = 30.0
@@ -169,6 +212,12 @@ class SGLangEngine:
     labelled: bool = False
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     stopped: bool = False
+    state_cache: StateCache | None = None
+
+    def kv_cache_gb(self) -> float | None:
+        states = _get_json(f"{self.base_url}/get_server_info").get("internal_states") or [{}]
+        value = (states[0].get("memory_usage") or {}).get("kvcache")
+        return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
     def knob_value(self, name: str) -> Any:
         server_arg = SGLANG_FLAGS[name].lstrip("-").replace("-", "_")
@@ -254,6 +303,7 @@ class SGLangKind:
     ready_timeout_s: float = 3600.0
     decode_timeout_s: float | None = None
     log_dir: Path = Path(".")
+    state_slots_per_request: int | None = None
     name: str = "sglang"
     metric_keys: Mapping[str, str] = field(default_factory=lambda: dict(SGLANG_METRIC_KEYS))
     #: The deployment's own lever values, by knob name: the baseline every candidate
@@ -283,7 +333,26 @@ class SGLangKind:
         return {**config, **knobs}
 
     def rejects(self, engine: Engine, knobs: Mapping[str, Any]) -> str | None:
-        return self.refusal({**engine.config, **knobs})
+        return self.refusal({**engine.config, **knobs}) or self.state_cache_refusal(engine, knobs)
+
+    def state_cache_slots(self, config: Mapping[str, Any]) -> int | None:
+        if "max_num_seqs" not in config or not self.state_slots_per_request:
+            return None
+        return int(config["max_num_seqs"]) * self.state_slots_per_request
+
+    def state_cache_refusal(self, engine: Engine, knobs: Mapping[str, Any]) -> str | None:
+        slots = self.state_cache_slots(knobs)
+        now = getattr(engine, "state_cache", None)
+        if slots is None or now is None or slots <= now.slots:
+            return None
+        kv_gb = engine.kv_cache_gb()
+        if kv_gb is None:
+            return None
+        needed, room = slots * now.gb_per_slot, now.gb + kv_gb
+        if needed < room:
+            return None
+        return (f"max_num_seqs {knobs['max_num_seqs']} needs {slots} state cache slots, about "
+                f"{needed:.1f} GB, and the state cache and KV cache together have {room:.1f} GB")
 
     def launch_argv(self, config: Mapping[str, Any], port: int) -> list[str]:
         if any(arg == "--revision" or arg.startswith("--revision=") for arg in self.extra_args):
@@ -307,7 +376,10 @@ class SGLangKind:
             argv.append("--trust-remote-code")
         for knob_name, value in values.items():
             argv += [SGLANG_FLAGS[knob_name], str(value)]
-        return argv + list(self.extra_args)
+        slots = self.state_cache_slots(values)
+        if slots is None:
+            return argv + list(self.extra_args)
+        return argv + without_flag(self.extra_args, STATE_CACHE_FLAG) + [STATE_CACHE_FLAG, str(slots)]
 
     def launch(self, config: Mapping[str, Any], *, traced: bool = False,
                labels: bool = True) -> SGLangEngine:
@@ -332,6 +404,12 @@ class SGLangKind:
         try:
             wait_healthy(base_url, process, self.ready_timeout_s, log_path)
             engine.version = str(_get_json(f"{base_url}/get_server_info").get("version", ""))
+            engine.state_cache = state_cache_from_log(log_path.read_text(errors="replace"))
+            if engine.state_cache and engine.state_cache.slots_per_request:
+                self.state_slots_per_request = engine.state_cache.slots_per_request
+                cap = engine.state_cache.running_cap
+                if cap and engine.config.get("max_num_seqs", 0) > cap:
+                    engine.config["max_num_seqs"] = cap
         except Exception as error:
             engine.stop()
             raise LaunchError(f"SGLang did not start: {error}") from error

@@ -759,3 +759,95 @@ def test_a_dropped_request_to_a_server_that_is_still_up_is_not_a_lost_engine(mon
     engine = SGLangEngine(process=Alive(), base_url="http://127.0.0.1:1", config={})
     with pytest.raises(sglang.http.client.IncompleteRead):
         engine.run(Batch(prompts=["hello"], output_tokens=[4]))
+
+
+STATE_CACHE_LOG = (
+    "[2026-11-29 03:32:11] max_running_requests is capped to 43 by the mamba state cache "
+    "(max_mamba_cache_size=219, 5 state slots per request). To raise it: increase --mamba-full-memory-ratio\n"
+    "[2026-11-29 03:32:11] Mamba Cache is allocated. max_mamba_cache_size: 219, conv_state size: 0.60GB, "
+    "ssm_state size: 30.94GB \n"
+    "[2026-11-29 03:32:12] KV Cache is allocated. dtype: torch.bfloat16, #tokens: 574685, K size: 17.54 GB, "
+    "V size: 17.54 GB\n")
+
+
+def test_the_state_cache_is_read_from_the_server_log():
+    state = sglang.state_cache_from_log(STATE_CACHE_LOG)
+    assert (state.slots, state.slots_per_request, state.running_cap) == (219, 5, 43)
+    assert state.gb == pytest.approx(31.54)
+    assert state.gb_per_slot == pytest.approx(31.54 / 220)
+    uncapped = sglang.state_cache_from_log(STATE_CACHE_LOG.split("\n", 1)[1])
+    assert (uncapped.slots, uncapped.slots_per_request) == (219, None)
+    assert sglang.state_cache_from_log("KV Cache is allocated. #tokens: 574685") is None
+
+
+def test_launch_learns_the_state_slots_per_request_from_the_server_log(tmp_path, spawned, monkeypatch):
+    monkeypatch.setattr(sglang, "wait_healthy", lambda url, process, timeout, log: log.write_text(STATE_CACHE_LOG))
+    kind = SGLangKind(model="Qwen/Qwen3.8-27B", log_dir=tmp_path)
+    assert kind.state_slots_per_request is None
+    engine = kind.launch({})
+    assert engine.state_cache.slots == 219
+    assert kind.state_slots_per_request == 5
+    assert "--max-mamba-cache-size" not in spawned[-1][0]
+
+
+def test_a_model_without_a_state_cache_leaves_the_kind_alone(tmp_path, spawned):
+    kind = SGLangKind(model="Qwen/Qwen3-8B", log_dir=tmp_path)
+    engine = kind.launch({"max_num_seqs": 128})
+    assert engine.state_cache is None
+    assert kind.state_slots_per_request is None
+    assert "--max-mamba-cache-size" not in spawned[-1][0]
+
+
+def test_max_num_seqs_sizes_the_state_cache_once_the_slots_per_request_are_known():
+    kind = SGLangKind(model="Qwen/Qwen3.8-27B", state_slots_per_request=5)
+    argv = kind.launch_argv({"max_num_seqs": 86}, 30000)
+    assert argv[argv.index("--max-running-requests") + 1] == "86"
+    assert argv[argv.index("--max-mamba-cache-size") + 1] == "430"
+    assert "--max-mamba-cache-size" not in kind.launch_argv({}, 30000)
+    assert "--max-mamba-cache-size" not in kind.launch_argv({"max_num_batched_tokens": 4096,
+                                                             "gpu_memory_utilization": 0.85}, 30000)
+
+
+@pytest.mark.parametrize("extra", [("--max-mamba-cache-size", "192"), ("--max-mamba-cache-size=192",)])
+def test_the_lever_replaces_a_state_cache_size_from_extra_args(extra):
+    kind = SGLangKind(model="Qwen/Qwen3.8-27B", state_slots_per_request=5,
+                      extra_args=("--attention-backend", "fa3", *extra))
+    argv = kind.launch_argv({"max_num_seqs": 64}, 30000)
+    assert argv.count("--max-mamba-cache-size") == 1
+    assert argv[argv.index("--max-mamba-cache-size") + 1] == "320"
+    assert "192" not in argv and "--max-mamba-cache-size=192" not in argv
+    assert argv[argv.index("--attention-backend") + 1] == "fa3"
+    untouched = kind.launch_argv({}, 30000)
+    assert "192" in " ".join(untouched)
+
+
+@pytest.mark.parametrize(("asked", "refused"), [(86, False), (172, True), (22, False)])
+def test_a_state_cache_that_cannot_fit_is_refused_before_anything_launches(monkeypatch, asked, refused):
+    info = {"internal_states": [{"memory_usage": {"kvcache": 35.08}}]}
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: info)
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={},
+                          state_cache=sglang.state_cache_from_log(STATE_CACHE_LOG))
+    kind = SGLangKind(model="Qwen/Qwen3.8-27B", state_slots_per_request=5)
+    reason = kind.rejects(engine, {"max_num_seqs": asked})
+    assert (reason is not None) == refused
+    if refused:
+        assert "860 state cache slots" in reason and "66.6 GB" in reason
+
+
+def test_no_state_cache_means_no_state_cache_refusal():
+    engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
+    assert SGLangKind(model="Qwen/Qwen3-8B").rejects(engine, {"max_num_seqs": 4096}) is None
+    assert SGLangKind(model="Qwen/Qwen3-8B", state_slots_per_request=5).rejects(engine, {"max_num_seqs": 4096}) is None
+
+
+def test_a_baseline_the_state_cache_capped_is_recorded_at_the_cap(tmp_path, spawned, monkeypatch):
+    log = STATE_CACHE_LOG.replace("capped to 43", "capped to 38").replace("=219", "=192").replace(": 219", ": 192")
+    monkeypatch.setattr(sglang, "wait_healthy", lambda url, process, timeout, log_path: log_path.write_text(log))
+    kind = SGLangKind(model="Qwen/Qwen3.8-27B", log_dir=tmp_path, extra_args=["--max-mamba-cache-size", "192"])
+    engine = kind.launch({"max_num_seqs": 64})
+    assert spawned[-1][0][-2:] == ["--max-mamba-cache-size", "192"]
+    assert engine.config["max_num_seqs"] == 38
+    kind.launch(kind.merge(engine.config, {}))
+    assert spawned[-1][0][-2:] == ["--max-mamba-cache-size", "190"]
+    kind.launch(kind.merge(engine.config, {"max_num_seqs": 76}))
+    assert spawned[-1][0][-2:] == ["--max-mamba-cache-size", "380"]
