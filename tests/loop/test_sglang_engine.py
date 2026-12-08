@@ -678,3 +678,84 @@ def test_only_max_num_seqs_reads_the_running_request_limit(monkeypatch):
     monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: info)
     engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
     assert engine.knob_value("max_num_batched_tokens") == 8192
+
+
+class Exited:
+    returncode = -9
+
+    def poll(self):
+        return self.returncode
+
+
+class Alive:
+    returncode = None
+
+    def poll(self):
+        return None
+
+
+def refuse(url, body=None, *, timeout):
+    raise sglang.urllib.error.URLError(ConnectionRefusedError("refused"))
+
+
+@pytest.mark.parametrize("call", [lambda engine: engine.reset_prefix_cache(),
+                                  lambda engine: engine.run(Batch(prompts=["hello"], output_tokens=[4]))])
+def test_a_call_to_a_server_that_has_exited_says_the_engine_is_lost(monkeypatch, call):
+    from gitm.engines.interface import EngineLost, EngineTimeout
+
+    monkeypatch.setattr(sglang, "_post", refuse)
+    engine = SGLangEngine(process=Exited(), base_url="http://127.0.0.1:1", config={})
+    with pytest.raises(EngineLost, match="exited with -9") as raised:
+        call(engine)
+    assert not isinstance(raised.value, EngineTimeout)
+
+
+@pytest.mark.parametrize("call", [lambda engine: engine.reset_prefix_cache(),
+                                  lambda engine: engine.run(Batch(prompts=["hello"], output_tokens=[4]))])
+def test_a_failed_call_to_a_server_that_is_still_up_is_not_a_lost_engine(monkeypatch, call):
+    monkeypatch.setattr(sglang, "_post", refuse)
+    monkeypatch.setattr(sglang, "EXIT_GRACE_S", 0.0)
+    engine = SGLangEngine(process=Alive(), base_url="http://127.0.0.1:1", config={})
+    with pytest.raises(sglang.urllib.error.URLError):
+        call(engine)
+
+
+class Dying:
+    returncode = None
+
+    def __init__(self):
+        self.polls = 0
+
+    def poll(self):
+        self.polls += 1
+        if self.polls >= 3:
+            self.returncode = -9
+        return self.returncode
+
+
+@pytest.mark.parametrize("error", [sglang.http.client.RemoteDisconnected("closed without response"),
+                                   ConnectionResetError("reset by peer"),
+                                   sglang.http.client.IncompleteRead(b"partial")])
+@pytest.mark.parametrize("call", [lambda engine: engine.reset_prefix_cache(),
+                                  lambda engine: engine.run(Batch(prompts=["hello"], output_tokens=[4]))])
+def test_a_server_that_dies_mid_request_is_a_lost_engine(monkeypatch, call, error):
+    from gitm.engines.interface import EngineLost
+
+    def drop(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(sglang, "_post", drop)
+    engine = SGLangEngine(process=Dying(), base_url="http://127.0.0.1:1", config={})
+    with pytest.raises(EngineLost, match="exited with -9"):
+        call(engine)
+
+
+def test_a_dropped_request_to_a_server_that_is_still_up_is_not_a_lost_engine(monkeypatch):
+    def drop(*args, **kwargs):
+        raise sglang.http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(sglang, "_post", drop)
+    monkeypatch.setattr(sglang, "EXIT_GRACE_S", 0.0)
+    engine = SGLangEngine(process=Alive(), base_url="http://127.0.0.1:1", config={})
+    with pytest.raises(sglang.http.client.IncompleteRead):
+        engine.run(Batch(prompts=["hello"], output_tokens=[4]))
