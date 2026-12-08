@@ -305,6 +305,7 @@ class SGLangKind:
     log_dir: Path = Path(".")
     state_slots_per_request: int | None = None
     state_baseline_slots: int | None = None
+    state_baseline_memory: float | None = None
     name: str = "sglang"
     metric_keys: Mapping[str, str] = field(default_factory=lambda: dict(SGLANG_METRIC_KEYS))
     #: The deployment's own lever values, by knob name: the baseline every candidate
@@ -340,12 +341,16 @@ class SGLangKind:
         if "max_num_seqs" not in config or not self.state_slots_per_request:
             return None
         slots = int(config["max_num_seqs"]) * self.state_slots_per_request
-        if self.state_baseline_slots is not None and slots <= self.state_baseline_slots:
+        if (self.state_baseline_slots is not None and slots <= self.state_baseline_slots
+                and self.memory_fraction(config) == self.state_baseline_memory):
             return None
         return slots
 
+    def memory_fraction(self, config: Mapping[str, Any]) -> float | None:
+        return config.get("gpu_memory_utilization", self.mem_fraction_static)
+
     def state_cache_refusal(self, engine: Engine, knobs: Mapping[str, Any]) -> str | None:
-        slots = self.state_cache_slots(knobs)
+        slots = self.state_cache_slots({**getattr(engine, "config", {}), **knobs})
         now = getattr(engine, "state_cache", None)
         if slots is None or now is None or slots <= now.slots:
             return None
@@ -429,6 +434,7 @@ class SGLangKind:
         baseline = self.state_baseline_slots is None
         if baseline:
             self.state_baseline_slots = state.slots
+            self.state_baseline_memory = self.memory_fraction(engine.config)
         if not state.slots_per_request:
             return False
         unsized = self.state_slots_per_request is None

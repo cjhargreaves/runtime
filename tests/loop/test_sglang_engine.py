@@ -876,6 +876,23 @@ def test_a_rollback_to_a_baseline_under_the_cap_keeps_the_pool_sglang_chose(tmp_
     assert argv[-2:] == ["--max-mamba-cache-size", "320"]
 
 
+def test_a_candidate_under_the_baseline_pool_is_still_sized_when_the_memory_setting_differs(tmp_path, spawned, monkeypatch):
+    smaller = STATE_CACHE_LOG.replace("capped to 43", "capped to 39").replace("=219", "=195").replace(": 219", ": 195")
+    write_logs(monkeypatch, [STATE_CACHE_LOG, smaller, smaller])
+    info = {"version": "0.5.23", "internal_states": [{"memory_usage": {"kvcache": 35.08}}]}
+    monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: info)
+    kind = SGLangKind(model="Qwen/Qwen3.8-27B", log_dir=tmp_path)
+    baseline = kind.launch({"gpu_memory_utilization": 0.84})
+    assert (kind.state_baseline_slots, kind.state_baseline_memory) == (219, 0.84)
+    lower = kind.launch(kind.merge(baseline.config, {"gpu_memory_utilization": 0.8}))
+    assert "--max-mamba-cache-size" not in spawned[-1][0]
+    kind.launch(kind.merge(lower.config, {"max_num_seqs": 42}))
+    assert spawned[-1][0][-2:] == ["--max-mamba-cache-size", "210"]
+    assert kind.launch_argv({"gpu_memory_utilization": 0.84, "max_num_seqs": 42}, 30000).count("--max-mamba-cache-size") == 0
+    assert kind.state_cache_slots({"gpu_memory_utilization": 0.8, "max_num_seqs": 42}) == 210
+    assert kind.state_cache_refusal(lower, {"max_num_seqs": 42}) is None
+
+
 def test_the_first_candidate_over_the_cap_is_relaunched_with_a_state_cache_that_fits_it(tmp_path, spawned, monkeypatch):
     sized = STATE_CACHE_LOG.split("\n", 1)[1].replace(": 219", ": 320")
     remaining = write_logs(monkeypatch, [UNCAPPED_LOG, STATE_CACHE_LOG, sized])
