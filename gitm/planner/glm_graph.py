@@ -68,6 +68,7 @@ from gitm.planner.roofline import (
     ShardingConfig,
     WeightExecution,
     act_quant_bytes,
+    collective,
     distinct_experts,
     expert_pad_factor,
     kv_elem_bytes,
@@ -1039,27 +1040,19 @@ def _emit_collective(
     layer sends tokens to expert ranks, and charging the dense layers for one puts
     wire traffic on a block with no experts to send to.
 
-    ``serial_launches`` is withheld when the SKU carries no interconnect
-    bandwidth, so an unpriced collective still predicts zero time and
-    :attr:`Graph.has_unpriced_collectives` keeps reporting it. A latency floor
-    there would convert "cannot price this" into "costs two microseconds".
+    Priced by :func:`~gitm.planner.roofline.collective`.
     """
     tp = max(1, sh.tp)
     if tp <= 1 and sh.ep <= 1:
         return
     aw = weight_bytes(spec.act_dtype)
-    link = replace(hw, peak_mem_bw_bytes_per_s=hw.interconnect_bw_bytes_per_s)
-    priced = hw.interconnect_bw_bytes_per_s > 0
 
-    def add_link(name_op: str, byts: float) -> None:
+    def add_link(name_op: str, byts: float, kind: str, world: int) -> None:
         name = f"{prefix}{name_op}"
         g.nodes.append(
             PredictedNode(
                 name, layer,
-                roofline(
-                    name, 0.0, byts, link, spec.act_dtype,
-                    estimated=True, serial_launches=1 if priced else 0,
-                ),
+                collective(name, byts, hw, spec.act_dtype, kind=kind, world=world),
                 # The one region this graph expects off the compute stream.
                 # A declaration, not a check: nothing reads this field today
                 # (monitor.py tests overlap on the *observed* stream), so it is a
@@ -1073,9 +1066,10 @@ def _emit_collective(
         add_link(
             "moe_all_to_all",
             2.0 * rows * spec.num_experts_per_tok * spec.hidden * aw * off_rank,
+            "all_to_all", sh.ep,
         )
     if tp > 1:
-        add_link(op, (2.0 * (tp - 1) / tp) * rows * spec.hidden * aw)
+        add_link(op, (2.0 * (tp - 1) / tp) * rows * spec.hidden * aw, "all_reduce", tp)
 
 
 def predict_glm_graph(
@@ -1178,16 +1172,13 @@ def predict_glm_graph(
     # 19.8 MB at 32 rows, which is small in bytes and is one more unavoidable
     # collective on the critical path between the last layer and the sample.
     if sh.tp > 1:
-        link = replace(hw, peak_mem_bw_bytes_per_s=hw.interconnect_bw_bytes_per_s)
-        priced = hw.interconnect_bw_bytes_per_s > 0
         g.nodes.append(
             PredictedNode(
                 "logits_all_gather", None,
-                roofline(
-                    "logits_all_gather", 0.0,
+                collective(
+                    "logits_all_gather",
                     batch.logits_rows * spec.vocab * 4.0 * (sh.tp - 1) / sh.tp,
-                    link, "fp32", estimated=True,
-                    serial_launches=1 if priced else 0,
+                    hw, "fp32", kind="all_gather", world=sh.tp,
                 ),
                 expected_stream_id=1,
             )

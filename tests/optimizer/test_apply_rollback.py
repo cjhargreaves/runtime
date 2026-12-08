@@ -519,3 +519,15 @@ def test_a_gate_thread_that_never_started_does_not_block_later_candidates():
     apply_mod._unfinished_gates.append(
         apply_mod._GateRun(threading.Thread(target=lambda: None), threading.Event()))
     assert apply_mod._gates_still_running() == []
+
+
+class _GoneAtBaseline(DictApplicator):
+    def snapshot(self):
+        from gitm.engines.interface import EngineLost
+        raise EngineLost("the server exited with -9")
+
+
+def test_a_baseline_on_a_lost_engine_stops_the_run_like_a_timed_out_one():
+    res = apply_intervention(_spec(), _GoneAtBaseline({"block_size": 8}))
+    assert res.restore_failed and not res.kept
+    assert res.error == "the engine is gone, nothing applied: the server exited with -9"

@@ -539,12 +539,14 @@ def test_glm_ridges_and_kv_per_token():
 
 
 def test_glm_decode_floor_reproduces():
-    """Note §4.1: 16.254 ms at B=32, S=8192, TP8/EP8; moe_routed 12.052 ms."""
+    """B=32, S=8192, TP8/EP8: moe_routed 12.052 ms (note §4.1). The total is the
+    note's 16.254 ms with each of the 156 all-reduces at alpha + bytes (5.765 us)
+    instead of one launch (2 us), and the logits all-gather at its measured alpha."""
     g = predict_glm_graph(
         load_spec("glm-5.2-fp8"), H200, BASELINE, ShardingConfig(tp=8, ep=8)
     )
     routed = sum(n.prediction.t_pred_s for n in g.nodes if n.op == "moe_routed")
-    assert g.total_pred_s * 1e3 == pytest.approx(16.254, abs=0.001)
+    assert g.total_pred_s * 1e3 == pytest.approx(16.852, abs=0.001)
     assert routed * 1e3 == pytest.approx(12.052, abs=0.001)
     assert not g.has_fallback_peaks
 
@@ -626,8 +628,8 @@ def test_plan_prices_an_explicit_cache_dtype_over_the_resolved_default(capsys):
     default = capsys.readouterr().out
     assert main([*base, "--kv-cache-dtype", "bf16"]) == 0
     wide = capsys.readouterr().out
-    assert "serial proxy 11.404 ms/step" in default and "35,136 B/token" in default
-    assert "serial proxy 13.323 ms/step" in wide and "70,272 B/token" in wide
+    assert "serial proxy 11.890 ms/step" in default and "35,136 B/token" in default
+    assert "serial proxy 13.809 ms/step" in wide and "70,272 B/token" in wide
     assert "4.5 GB workspace" in default and "46.2 GB for KV" in default
 
 

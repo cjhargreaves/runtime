@@ -1,0 +1,41 @@
+# gitm offline run --config examples/offline/qwen3-sglang-lab.yaml
+#
+# The Dec 5 lab stand-in (ENG-71): Qwen3.8-27B (hybrid: linear and full
+# attention, BF16) on one H200 under SGLang 0.5.23, the setup ENG-258 falls back
+# to until the pilot's is confirmed.
+# The search runs the loop's sglang-decode workload on the traffic stage's trace;
+# --no-search runs everything before it.
+
+# What the customer runs now. Every candidate is measured against this.
+target:
+  engine: sglang
+  version: 0.5.23
+  model: Qwen/Qwen3.8-27B
+  revision: 37561816e66b5b9153b1b64c10968c18c1e6f4a0
+  gpus: 1
+  launch_args: {}            # SGLang's defaults; by SGLang's own names, e.g.
+                             # {chunked_prefill_size: 8192, context_length: 40960}
+
+# Where the workload comes from. A trace, when given, is used instead of
+# rebuilding traffic from the collector window (ENG-236).
+# telemetry:
+#   collector: postgresql://collector@gitmachine-1/collector
+#   node: gitmachine-2
+#   window: 2026-11-21T10:00Z/PT1H
+traffic:
+  trace: mooncake:~/traces/toolagent_trace.jsonl
+
+# The latency pair a winner has to meet, P99 in seconds. Leave it out and the run
+# is judged against the baseline's own P99s.
+# slo:
+#   ttft_s: 2.0
+#   tpot_s: 0.050
+
+objective: goodput
+
+search:
+  budget: 4h
+
+# false: the winner is handed to the customer's operator instead of restarted in.
+apply:
+  restart_allowed: true

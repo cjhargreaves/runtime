@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -454,6 +455,133 @@ def test_the_sglang_decode_workload_hands_the_loop_an_engine_a_kind_and_a_batch(
         runner.engine.stop()
 
 
+MOONCAKE = Path(__file__).resolve().parents[1] / "fixtures" / "traffic" / "mooncake_slice.jsonl"
+
+
+def _fake_server(monkeypatch):
+    real_argv = SGLangKind.launch_argv
+
+    def stand_in_argv(kind, config, port):
+        server = str(Path(__file__).parent / "fake_sglang_server.py")
+        return [sys.executable, server, *real_argv(kind, config, port)[3:]]
+
+    monkeypatch.setattr(SGLangKind, "launch_argv", stand_in_argv)
+
+
+def test_the_sglang_decode_workload_replays_a_trace(tmp_path, monkeypatch):
+    """With GITM_SGLANG_TRAFFIC set, the server gets the trace's requests as token ids,
+    each generated to exactly its own length, not the synthetic batch. The vocabulary and
+    the context limit come from the server: here a multimodal-style config and a served
+    context that drops the trace's longer requests."""
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.traffic.adapters import read_mooncake
+    from gitm.workloads import get_factory
+
+    trace = read_mooncake(MOONCAKE)
+    context = 4096
+    fits = [r for r in trace.requests if r.output_tokens and r.input_tokens + r.output_tokens <= context]
+    assert 0 < len(fits) < len(trace.requests), "the fixture must have requests on both sides of the limit"
+
+    (tmp_path / "config.json").write_text('{"text_config": {"vocab_size": 151936}}')
+    _fake_server(monkeypatch)
+    monkeypatch.setenv("FAKE_SGLANG_CONTEXT_LENGTH", str(context))
+    monkeypatch.setenv("GITM_BUILD_TIMEOUT_S", "30")
+    monkeypatch.setenv("GITM_SGLANG_MODEL", str(tmp_path))
+    monkeypatch.setenv("GITM_SGLANG_PROMPTS", "1000")
+    monkeypatch.setenv("GITM_SGLANG_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("GITM_SGLANG_TRAFFIC", f"mooncake:{MOONCAKE}")
+    with pytest.warns(RuntimeWarning, match="sglang-decode traffic"):
+        runner = get_factory("sglang-decode")(LoopConfig(workload="sglang-decode"))
+    try:
+        batch = runner.batch
+        assert batch.ignore_eos
+        assert batch.output_tokens == [r.output_tokens for r in fits]
+        assert [len(p) for p in batch.prompts] == [r.input_tokens for r in fits]
+        assert all(0 <= t < 151936 for p in batch.prompts for t in p)
+        out = runner()
+        assert out["generated_tokens"] == sum(batch.output_tokens)
+        assert out["traffic"]["source"] == "mooncake"
+        assert out["traffic"]["requests"] == len(fits)
+    finally:
+        runner.engine.stop()
+
+
+def test_sglang_traffic_with_nothing_that_fits_stops_the_server(tmp_path, monkeypatch):
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.workloads import get_factory
+
+    (tmp_path / "config.json").write_text('{"vocab_size": 151936}')
+    stopped = []
+    real_stop = SGLangEngine.stop
+
+    def recording_stop(engine):
+        stopped.append(engine)
+        real_stop(engine)
+
+    _fake_server(monkeypatch)
+    monkeypatch.setattr(SGLangEngine, "stop", recording_stop)
+    monkeypatch.setenv("FAKE_SGLANG_CONTEXT_LENGTH", "8")
+    monkeypatch.setenv("GITM_BUILD_TIMEOUT_S", "30")
+    monkeypatch.setenv("GITM_SGLANG_MODEL", str(tmp_path))
+    monkeypatch.setenv("GITM_SGLANG_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("GITM_SGLANG_TRAFFIC", f"mooncake:{MOONCAKE}")
+    with pytest.raises(RuntimeError, match="no usable request"):
+        get_factory("sglang-decode")(LoopConfig(workload="sglang-decode"))
+    assert len(stopped) == 1
+
+
+def test_the_sglang_decode_workload_launches_the_deployment_as_its_baseline(monkeypatch):
+    """The revision and launch settings reach the server: a setting a lever owns becomes
+    that lever's baseline (so candidates inherit it and the flag is not passed twice),
+    any other is passed as its flag."""
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.workloads import get_factory
+
+    launched = {}
+
+    def capture(kind, config, **flags):
+        launched.update(config=dict(config), argv=kind.launch_argv(config, 30000))
+
+    monkeypatch.setattr(SGLangKind, "launch", capture)
+    monkeypatch.setenv("GITM_SGLANG_MODEL", "Qwen/Qwen3.8-27B")
+    monkeypatch.setenv("GITM_SGLANG_REVISION", "abc123")
+    monkeypatch.setenv("GITM_SGLANG_LAUNCH_JSON", json.dumps(
+        {"chunked_prefill_size": 8192, "mem_fraction_static": 0.85, "context_length": 40960,
+         "enable_mixed_chunk": True, "disable_radix_cache": False}))
+    monkeypatch.delenv("GITM_SGLANG_TRAFFIC", raising=False)
+    kind = get_factory("sglang-decode")(LoopConfig(workload="sglang-decode")).kind
+    base = {"max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.85}
+    assert kind.base_config() == base and launched["config"] == base
+    argv = launched["argv"]
+    assert argv[argv.index("--revision") + 1] == "abc123"
+    assert argv[argv.index("--chunked-prefill-size") + 1] == "8192"
+    assert argv.count("--chunked-prefill-size") == 1
+    assert argv[argv.index("--mem-fraction-static") + 1] == "0.85"
+    assert argv[argv.index("--context-length") + 1] == "40960"
+    assert "--enable-mixed-chunk" in argv and "--disable-radix-cache" not in argv
+
+
+def test_sglang_launch_lists_and_mappings_are_passed_as_sglang_reads_them():
+    from gitm.workloads import _sglang_launch
+
+    _, extra = _sglang_launch(json.dumps(
+        {"json_model_override_args": {"a": 1}, "cuda_graph_bs": [1, 2],
+         "enable_mixed_chunk": True, "disable_radix_cache": False}))
+    assert extra == ("--json-model-override-args", '{"a":1}', "--cuda-graph-bs", "1", "2",
+                     "--enable-mixed-chunk")
+
+
+def test_the_sglang_launch_settings_refuse_a_revision(monkeypatch):
+    from gitm.scheduler.loop import LoopConfig
+    from gitm.workloads import get_factory
+
+    monkeypatch.setattr(SGLangKind, "launch", lambda kind, config, **flags: None)
+    monkeypatch.setenv("GITM_SGLANG_MODEL", "Qwen/Qwen3.8-27B")
+    monkeypatch.setenv("GITM_SGLANG_LAUNCH_JSON", '{"revision": "abc"}')
+    with pytest.raises(RuntimeError, match="GITM_SGLANG_REVISION"):
+        get_factory("sglang-decode")(LoopConfig(workload="sglang-decode"))
+
+
 def test_the_sglang_decode_workload_reads_remote_code_and_the_timeouts(monkeypatch):
     from gitm.scheduler.loop import LoopConfig
     from gitm.workloads import get_factory
@@ -596,3 +724,84 @@ def test_only_max_num_seqs_reads_the_running_request_limit(monkeypatch):
     monkeypatch.setattr(sglang, "_get_json", lambda url, timeout=15.0: info)
     engine = SGLangEngine(process=None, base_url="http://127.0.0.1:30000", config={})
     assert engine.knob_value("max_num_batched_tokens") == 8192
+
+
+class Exited:
+    returncode = -9
+
+    def poll(self):
+        return self.returncode
+
+
+class Alive:
+    returncode = None
+
+    def poll(self):
+        return None
+
+
+def refuse(url, body=None, *, timeout):
+    raise sglang.urllib.error.URLError(ConnectionRefusedError("refused"))
+
+
+@pytest.mark.parametrize("call", [lambda engine: engine.reset_prefix_cache(),
+                                  lambda engine: engine.run(Batch(prompts=["hello"], output_tokens=[4]))])
+def test_a_call_to_a_server_that_has_exited_says_the_engine_is_lost(monkeypatch, call):
+    from gitm.engines.interface import EngineLost, EngineTimeout
+
+    monkeypatch.setattr(sglang, "_post", refuse)
+    engine = SGLangEngine(process=Exited(), base_url="http://127.0.0.1:1", config={})
+    with pytest.raises(EngineLost, match="exited with -9") as raised:
+        call(engine)
+    assert not isinstance(raised.value, EngineTimeout)
+
+
+@pytest.mark.parametrize("call", [lambda engine: engine.reset_prefix_cache(),
+                                  lambda engine: engine.run(Batch(prompts=["hello"], output_tokens=[4]))])
+def test_a_failed_call_to_a_server_that_is_still_up_is_not_a_lost_engine(monkeypatch, call):
+    monkeypatch.setattr(sglang, "_post", refuse)
+    monkeypatch.setattr(sglang, "EXIT_GRACE_S", 0.0)
+    engine = SGLangEngine(process=Alive(), base_url="http://127.0.0.1:1", config={})
+    with pytest.raises(sglang.urllib.error.URLError):
+        call(engine)
+
+
+class Dying:
+    returncode = None
+
+    def __init__(self):
+        self.polls = 0
+
+    def poll(self):
+        self.polls += 1
+        if self.polls >= 3:
+            self.returncode = -9
+        return self.returncode
+
+
+@pytest.mark.parametrize("error", [sglang.http.client.RemoteDisconnected("closed without response"),
+                                   ConnectionResetError("reset by peer"),
+                                   sglang.http.client.IncompleteRead(b"partial")])
+@pytest.mark.parametrize("call", [lambda engine: engine.reset_prefix_cache(),
+                                  lambda engine: engine.run(Batch(prompts=["hello"], output_tokens=[4]))])
+def test_a_server_that_dies_mid_request_is_a_lost_engine(monkeypatch, call, error):
+    from gitm.engines.interface import EngineLost
+
+    def drop(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(sglang, "_post", drop)
+    engine = SGLangEngine(process=Dying(), base_url="http://127.0.0.1:1", config={})
+    with pytest.raises(EngineLost, match="exited with -9"):
+        call(engine)
+
+
+def test_a_dropped_request_to_a_server_that_is_still_up_is_not_a_lost_engine(monkeypatch):
+    def drop(*args, **kwargs):
+        raise sglang.http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(sglang, "_post", drop)
+    monkeypatch.setattr(sglang, "EXIT_GRACE_S", 0.0)
+    engine = SGLangEngine(process=Alive(), base_url="http://127.0.0.1:1", config={})
+    with pytest.raises(sglang.http.client.IncompleteRead):
+        engine.run(Batch(prompts=["hello"], output_tokens=[4]))

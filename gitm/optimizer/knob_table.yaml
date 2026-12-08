@@ -143,10 +143,12 @@ knobs:
   values:
     - {value: ngram, sglang: NGRAM, with: {num_speculative_tokens: 5}}
     - {value: suffix, sglang: null, with: {num_speculative_tokens: 5}}
-    # SGLang's NEXTN needs num-steps, topk and draft tokens together: null until the table
-    # can carry per-engine companions.
     - {value: mtp, sglang: null, requires: {mtp_layers: {min: 1}},
        with: {num_speculative_tokens: 1}}
+    # SGLang's name for the checkpoint's own MTP head (NEXTN is an alias of it), which takes
+    # its steps, top-k and draft tokens together.
+    - {value: mtp, vllm: null, sglang: EAGLE, requires: {mtp_layers: {min: 1}},
+       with: {speculative_num_steps: 3, speculative_eagle_topk: 1, num_speculative_tokens: 4}}
 
 - concept: num_speculative_tokens
   stage: speculation
@@ -155,6 +157,23 @@ knobs:
   vllm: --speculative-config.num_speculative_tokens
   parent: {speculative_method: true}
   values: [2, 3, 5, 8]
+
+# MTP's companions on SGLang. Alone they need a speculative launch.
+- concept: speculative_num_steps
+  stage: speculation
+  lossless: true
+  sglang: --speculative-num-steps
+  vllm: null
+  parent: {speculative_method: mtp}
+  values: [3]
+
+- concept: speculative_eagle_topk
+  stage: speculation
+  lossless: true
+  sglang: --speculative-eagle-topk
+  vllm: null
+  parent: {speculative_method: mtp}
+  values: [1]
 
 # ================================================================ more candidates
 # Ported from the 77-concept draft (built from each engine's arg definitions, 2026-11-17).
@@ -385,9 +404,9 @@ knobs:
 - concept: lean_attention
   stage: kernels
   lossless: numerics
-  sglang: --enable-lean-attention
+  sglang: --enable-lean-attention  # a switch: no way to say false, unset picks by context length
   vllm: null
-  values: [true, false]
+  values: [true]
 
 - concept: linear_backend
   stage: kernels
@@ -482,6 +501,7 @@ knobs:
   lossless: true
   sglang: null
   vllm: --long-prefill-token-threshold
+  default: {vllm: 0}  # 0: off; vLLM 0.31 sets it only with max_num_partial_prefills > 1
   values: [512, 2048, 8192]
 
 - concept: mixed_chunk
@@ -491,6 +511,42 @@ knobs:
   vllm: null
   default: {sglang: false}
   values: [true]
+
+- concept: prefill_decode_interval
+  stage: scheduler
+  lossless: true
+  sglang: --prefill-decode-interval  # decode rounds after a prefill batch; 0 is off
+  vllm: null
+  default: {sglang: 0}
+  values: [1, 4, 16]
+
+# Hybrid models (linear-attention or state-space layers) keep a fixed-size state per request
+# beside the KV cache, and SGLang caps running requests at state slots / slots per request.
+- concept: state_memory_ratio
+  stage: scheduler
+  lossless: true
+  sglang: --mamba-full-memory-ratio  # state pool over KV pool
+  vllm: null
+  default: {sglang: 0.9}
+  requires: {linear_layers: true}
+  values: [0.5, 1.5, 2.0, 3.0]
+
+- concept: state_cache_slots
+  stage: scheduler
+  lossless: true
+  sglang: --max-mamba-cache-size  # sets the pool outright, over the ratio
+  vllm: null
+  requires: {linear_layers: true}
+  values: [160, 320, 384, 448]
+
+- concept: state_cache_strategy
+  stage: scheduler
+  lossless: true
+  sglang: --mamba-radix-cache-strategy
+  vllm: null
+  requires: {linear_layers: true}
+  # 4 slots a request against extra_buffer's 5. no_buffer needs the overlap schedule off.
+  values: [extra_buffer_lazy]
 
 - concept: prefill_interval
   stage: scheduler
@@ -578,7 +634,7 @@ knobs:
   sglang: --radix-eviction-policy
   vllm: null
   default: {sglang: lru}
-  values: [lfu, slru, tlru]
+  values: [lfu, slru]  # tlru also needs --radix-eviction-policy-config
 
 - concept: block_verification
   stage: speculation
@@ -588,7 +644,7 @@ knobs:
   default: {vllm: standard}
   parent: {speculative_method: mtp}
   values:
-  - {value: block, sglang: null}  # its parent, MTP, has no SGLang spelling yet
+  - {value: block, sglang: null}
 
 - concept: speculative_adaptive
   stage: speculation

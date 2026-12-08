@@ -12,8 +12,8 @@ Fields:
   ``busy_frac`` (share of ticks with a request running, to read the GPU means over busy
   time).
 * **KV:** ``kv_p90`` and ``preempt_per_s``.
-* **latency:** ``ttft_p50/p99`` and ``miss_ttft`` from the TTFT buckets; ``tpot_mean`` from
-  TPOT's sum and count; ``miss_tpot`` from the ITL buckets.
+* **latency:** ``ttft_p50/p99`` and ``miss_ttft`` from the TTFT buckets; ``tpot_mean`` and
+  ``tpot_p50/p99`` from TPOT's sum, count and buckets; ``miss_tpot`` from the ITL buckets.
 * **traffic shape:** ``in_p50/p90``, ``out_p50/p90``, ``in_out_ratio``, ``prefix_hit``.
 * **GPU (DCGM, when the collector runs with ``--gpu-source dcgm``):** ``gpus`` (devices the
   fields are over), ``gpu_sm_active_mean``, ``gpu_sm_active_spread`` (max - min over GPUs of each
@@ -27,11 +27,15 @@ Fields:
   more than one GPU, fewer GPUs than ``gpu_count``, or a GPU with no activity reading to
   rank it by, the GPU fields are missing.
 
-Engine gauges are summed across DP ranks per tick (vLLM labels each rank's series), so
-``running``, ``waiting`` and ``kv_p90`` are totals; the signatures divide by the DP size.
+Keys are the ones the collector stores for both engines (``collector/data/signal_names.json``,
+ENG-239). Engine gauges are summed across DP ranks per tick (vLLM labels each rank's series),
+so ``running``, ``waiting`` and ``kv_p90`` are totals; the signatures divide by the DP size.
 
-**What the store can't show.** The collector keeps TPOT as sum and count only, so there's
-no TPOT p50/p99, and ``miss_tpot`` is the share of decode steps (ITL) over the TPOT
+SGLang has no retraction counter. Its retractions come from its request log, as a histogram
+of retractions per finished request, so ``preempt_per_s`` is that histogram's sum over the
+window: retractions of the requests that finished in it.
+
+**What the store can't show.** ``miss_tpot`` is the share of decode steps (ITL) over the TPOT
 target. ITL is per step, so under speculation it overstates misses. Prefill stalls need
 per-request ITL gaps, which the store doesn't keep. Percentiles and miss shares from
 buckets are interpolated within a bucket, as Prometheus' ``histogram_quantile`` does. That's
@@ -55,32 +59,35 @@ from typing import Any
 
 __all__ = ["GPU_KEYS", "KEYS", "Snapshot", "snapshot"]
 
-#: Engine-neutral reading -> its core key per engine (the collector's alias tables).
-#: ``None``: that engine's alias table has no key for it yet (ENG-233 for SGLang).
+#: Engine-neutral reading -> the key the collector stores it under, the same on both engines.
+_SHARED = {
+    "running": "gen_ai.server.requests.running",
+    "waiting": "gen_ai.server.requests.waiting",
+    "kv_usage": "gen_ai.server.kv_cache.usage",
+    "finished": "gen_ai.server.request.count",
+    "ttft": "gen_ai.server.time_to_first_token",
+    "tpot": "gen_ai.server.time_per_output_token",
+    "itl": "gen_ai.server.inter_token_latency",
+    "prompt_tokens": "gen_ai.server.request.prompt_tokens",
+    "output_tokens": "gen_ai.server.request.generation_tokens",
+}
+#: Reading -> its key per engine. ``None``: the collector stores no key for it on that engine.
 KEYS: dict[str, dict[str, str | None]] = {
-    "running": {"vllm": "vllm.num_requests_running", "sglang": "sglang.num_running_reqs"},
-    "waiting": {"vllm": "vllm.num_requests_waiting", "sglang": "sglang.num_queue_reqs"},
-    "kv_usage": {"vllm": "vllm.kv_cache_usage_perc", "sglang": None},
-    "preemptions": {"vllm": "vllm.num_preemptions", "sglang": None},
-    "finished": {"vllm": "gen_ai.server.request.count", "sglang": "sglang.request_count"},
-    "ttft": {"vllm": "gen_ai.server.time_to_first_token", "sglang": "sglang.time_to_first_token"},
-    "tpot": {"vllm": "gen_ai.server.time_per_output_token", "sglang": None},
-    "itl": {"vllm": "vllm.inter_token_latency", "sglang": "sglang.inter_token_latency"},
-    "prompt_tokens": {"vllm": "vllm.request_prompt_tokens",
-                      "sglang": "sglang.request_prompt_tokens"},
-    "output_tokens": {"vllm": "vllm.request_generation_tokens",
-                      "sglang": "sglang.request_generation_tokens"},
-    "prefix_queries": {"vllm": "vllm.prefix_cache_queries", "sglang": None},
-    "prefix_hits": {"vllm": "vllm.prefix_cache_hits", "sglang": None},
-    "prefix_hit_rate": {"vllm": None, "sglang": "sglang.radix_cache_hit_rate"},
+    **{r: {"vllm": k, "sglang": k} for r, k in _SHARED.items()},
+    "preemptions": {"vllm": "gen_ai.server.preemptions",
+                    "sglang": "gen_ai.server.request.preemptions"},
+    "prefix_queries": {"vllm": "gen_ai.server.prefix_cache.queries", "sglang": None},
+    "prefix_hits": {"vllm": "gen_ai.server.prefix_cache.hits", "sglang": None},
+    "prefix_hit_rate": {"vllm": None, "sglang": "gen_ai.server.prefix_cache.hit_rate"},
 }
 #: DCGM fields the collector writes per GPU (``device_id`` on each row), engine-neutral.
+#: NVLink rows carry both directions under one key; ``nvlink_tx`` reads the transmit ones.
 GPU_KEYS: dict[str, str] = {
-    "sm_active": "nvidia.sm_active",
-    "gr_active": "nvidia.gr_engine_active",
-    "dram_active": "nvidia.dram_active",
-    "tensor_active": "nvidia.tensor_pipe_active",
-    "nvlink_tx": "nvidia.nvlink.tx_bytes_per_s",
+    "sm_active": "hw.gpu.sm.active",
+    "gr_active": "hw.gpu.graphics_engine.active",
+    "dram_active": "hw.gpu.dram.active",
+    "tensor_active": "hw.gpu.tensor_pipe.active",
+    "nvlink_tx": "hw.gpu.nvlink.throughput",
 }
 _GPU_OF = {v: k for k, v in GPU_KEYS.items()}
 #: GPU readings that are 0-1 activity fractions, to rank devices by how busy they are.
@@ -222,7 +229,12 @@ def snapshot(
     #: GPU reading -> device -> values over the windows' ticks.
     gpu: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for i, r in enumerate(metrics):
+        attrs = r.get("attributes") or {}
+        if isinstance(attrs, str):  # jsonb read back as text
+            attrs = json.loads(attrs)
         if r.get("key") in _GPU_OF and str(r.get("window_id")) in keep:
+            if attrs.get("network.io.direction", "transmit") != "transmit":
+                continue
             v, dev = r.get("value"), r.get("device_id")
             if dev is None or isinstance(v, bool) or not isinstance(v, int | float) \
                     or not math.isfinite(v) or v < 0:
@@ -239,9 +251,6 @@ def snapshot(
             problems.append(f"row {i} {r.get('key')}: unusable sample_ts or value")
             continue
         seen.add(reading)
-        attrs = r.get("attributes") or {}
-        if isinstance(attrs, str):  # jsonb read back as text
-            attrs = json.loads(attrs)
         if reading not in _GAUGES and reading != "prefix_hit_rate":
             closed.add(str(r["window_id"]))
         if reading in _GAUGES:
@@ -260,8 +269,11 @@ def snapshot(
                 h.total += float(v)
                 h.count += float(r.get("sample_count") or 0)
                 h.has_sum = True
-        elif reading == "finished" and attrs.get("finished_reason") in ("abort", "error"):
+        elif reading == "finished" \
+                and attrs.get("gen_ai.response.finish_reasons") in ("abort", "error"):
             continue  # an aborted or failed request wasn't served
+        elif "le" in attrs:
+            continue  # SGLang's retractions per request: the sum row is the count, not the buckets
         else:
             counters[reading] += float(v)
 
@@ -277,7 +289,10 @@ def snapshot(
     def why(reading: str) -> str:
         key = KEYS[reading][engine]
         if key is None:
-            return f"no {engine} key for {reading} in the alias table yet (ENG-233)"
+            return f"the collector stores no {engine} key for {reading}"
+        if engine == "sglang" and reading == "preemptions":
+            return (f"no {key} rows in these windows (SGLang's come from its request log: "
+                    "collector --engine-log, SGLang --log-requests)")
         return f"no {key} rows in these windows"
 
     def empty(reading: str) -> str:
@@ -325,20 +340,20 @@ def snapshot(
     else:
         missing["offered_rate"] = "no offered rate given (the store can't see the load generator)"
 
-    ttft = hists.get("ttft")
-    for name, q in (("ttft_p50", 0.5), ("ttft_p99", 0.99)):
-        v = ttft.quantile(q) if ttft else None
-        if v is None:
-            missing[name] = empty("ttft")
-        else:
-            out[name] = v
+    for reading in ("ttft", "tpot"):
+        h = hists.get(reading)
+        for q in (0.5, 0.99):
+            name = f"{reading}_p{int(q * 100)}"
+            v = h.quantile(q) if h else None
+            if v is None:
+                missing[name] = empty(reading)
+            else:
+                out[name] = v
     tpot = hists.get("tpot")
     if tpot and tpot.has_sum and tpot.count > 0:
         out["tpot_mean"] = tpot.total / tpot.count
     else:
         missing["tpot_mean"] = why("tpot")
-    for name in ("tpot_p50", "tpot_p99"):
-        missing[name] = "the store keeps TPOT as sum and count only, no buckets"
     for name, reading, target in (("miss_ttft", "ttft", ttft_slo_s),
                                   ("miss_tpot", "itl", tpot_slo_s)):
         h = hists.get(reading)

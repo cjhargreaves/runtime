@@ -42,10 +42,9 @@ nodes that produce them.
 
 Known limits, stated rather than hidden:
 
-* **Collectives are bandwidth-only.** No latency floor, so at decode message sizes
-  the all-to-all and all-reduce nodes are optimistic; they carry ``estimated``. A
-  SKU with no interconnect figure leaves them at zero, which
-  :attr:`Graph.has_unpriced_collectives` surfaces rather than banking as free.
+* **Collectives are alpha + bytes / bandwidth** (:func:`~gitm.planner.roofline.collective`).
+  Where no ``alpha`` is measured they are optimistic at decode message sizes,
+  and :attr:`Graph.uncalibrated_collective_ops` names them.
 * **Uniform routing.** :func:`~gitm.planner.roofline.distinct_experts` assumes a
   balanced router.
   Real routing is skewed, which touches *fewer* distinct experts and so moves less
@@ -63,7 +62,6 @@ Known limits, stated rather than hidden:
 from __future__ import annotations
 
 import math
-from dataclasses import replace
 from typing import Any
 
 from gitm.planner.graph import Graph, PredictedNode
@@ -72,6 +70,7 @@ from gitm.planner.roofline import (
     HardwareSpec,
     ShardingConfig,
     SparseMoEModelSpec,
+    collective,
     distinct_experts,
     kv_elem_bytes,
     roofline,
@@ -510,20 +509,15 @@ def _emit_layer(
         add("dspark", f_d + f_u, b_d + b_u, wd, estimated=True)
 
     # ── cross-rank traffic ──────────────────────────────────────────────────
-    # Priced against the interconnect, not HBM, by swapping the bandwidth term.
-    # Bandwidth-only: no latency floor, so at decode message sizes these are
-    # optimistic and flagged ``estimated``. A zero-bandwidth spec leaves them at
-    # t_pred == 0, which ``Graph.has_unpriced_collectives`` surfaces rather than
-    # letting a free all-to-all sit in the total.
+    # Priced by ``roofline.collective``.
     if tp > 1 or sh.ep > 1:
-        link = replace(hw, peak_mem_bw_bytes_per_s=hw.interconnect_bw_bytes_per_s)
 
-        def add_link(op: str, byts: float) -> None:
+        def add_link(op: str, byts: float, kind: str, world: int) -> None:
             name = f"{prefix}{op}"
             g.nodes.append(
                 PredictedNode(
                     name, layer,
-                    roofline(name, 0.0, byts, link, spec.act_dtype, estimated=True),
+                    collective(name, byts, hw, spec.act_dtype, kind=kind, world=world),
                 )
             )
 
@@ -535,11 +529,15 @@ def _emit_layer(
             add_link(
                 "moe_all_to_all",
                 2.0 * positions * spec.num_experts_per_tok * h * aw * off_rank,
+                "all_to_all", sh.ep,
             )
         if tp > 1:
-            # Two all-reduces per layer (post-attention, post-MoE). Ring cost is
-            # 2*(tp-1)/tp bytes per participant per reduction.
-            add_link("tp_all_reduce", 2.0 * (2.0 * (tp - 1) / tp) * positions * h * aw)
+            # Two all-reduces per layer (post-attention, post-MoE), one node
+            # each so alpha is paid twice. Ring cost is 2*(tp-1)/tp bytes per
+            # participant per reduction.
+            for _ in range(2):
+                add_link("tp_all_reduce", (2.0 * (tp - 1) / tp) * positions * h * aw,
+                         "all_reduce", tp)
 
 
 def predict_moe_graph(

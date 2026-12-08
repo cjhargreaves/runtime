@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import signal
@@ -18,7 +19,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from gitm.engines.interface import Batch, Engine, EngineTimeout, Knob, LaunchError, RunResult
+from gitm.engines.interface import (
+    Batch,
+    Engine,
+    EngineLost,
+    EngineTimeout,
+    Knob,
+    LaunchError,
+    RunResult,
+)
 from gitm.serve.metrics import parse_prometheus
 from gitm.serve.model_config import resolve_config_path
 from gitm.serve.vllm import shutdown
@@ -82,6 +91,22 @@ def stop_server(process: subprocess.Popen) -> None:
         except OSError:
             return
         time.sleep(0.1)
+
+
+EXIT_GRACE_S = 5.0
+CALL_ERRORS = (OSError, http.client.HTTPException)
+
+
+def server_exited(process: Any, grace_s: float = 0.0) -> bool:
+    poll = getattr(process, "poll", None)
+    if poll is None:
+        return False
+    deadline = time.monotonic() + grace_s
+    while poll() is None:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
 
 
 def rank0_lines(text: str) -> str:
@@ -193,8 +218,11 @@ class SGLangEngine:
         started = time.monotonic()
         try:
             outputs = json.loads(_post(f"{self.base_url}/generate", body, timeout=timeout))
-        except (TimeoutError, urllib.error.URLError) as error:
+        except CALL_ERRORS as error:
             if not isinstance(getattr(error, "reason", error), TimeoutError):
+                if server_exited(self.process, EXIT_GRACE_S):
+                    raise EngineLost(f"the SGLang server exited with {self.process.returncode} "
+                                     "during a decode") from error
                 raise
             self.stop()
             raise EngineTimeout(f"decode ran past {timeout:g}s, the SGLang server was stopped") from error
@@ -204,7 +232,12 @@ class SGLangEngine:
                          requests=request_records(metas))
 
     def reset_prefix_cache(self) -> None:
-        _post(f"{self.base_url}/flush_cache", timeout=60.0)
+        try:
+            _post(f"{self.base_url}/flush_cache", timeout=60.0)
+        except CALL_ERRORS as error:
+            if server_exited(self.process, EXIT_GRACE_S):
+                raise EngineLost(f"the SGLang server exited with {self.process.returncode}") from error
+            raise
 
     def stop(self) -> None:
         if self.stopped:
@@ -227,9 +260,12 @@ class SGLangKind:
     required_version: str | None = SGLANG_VERSION
     name: str = "sglang"
     metric_keys: Mapping[str, str] = field(default_factory=lambda: dict(SGLANG_METRIC_KEYS))
+    #: The deployment's own lever values, by knob name: the baseline every candidate
+    #: changes one thing on top of (as VLLMKind.base).
+    base: Mapping[str, Any] = field(default_factory=dict)
 
     def base_config(self) -> Mapping[str, Any]:
-        return {}
+        return dict(self.base)
 
     def knob(self, name: str) -> Knob | None:
         return Knob(name=name, default=None) if name in SGLANG_FLAGS else None

@@ -23,6 +23,7 @@ from .test_model_filter import (
     KIMI_K26,
     QWEN3_8B,
     QWEN3_32B,
+    QWEN38_27B,
     _ctx,
     _engine,
 )
@@ -127,7 +128,8 @@ def test_engine_spellings_and_values_an_engine_lacks():
     assert sg["max_num_batched_tokens=4096"].flag == "--chunked-prefill-size"
     assert "attention_backend=FLASH_ATTN_MLA" not in sg
     assert "speculative_method=suffix" not in sg
-    assert "speculative_method=mtp" not in sg
+    assert "prefix_cache_eviction=tlru" not in sg  # needs a second flag
+    assert sg["dcp_q_replicate=False"].engine_value is False
     assert "block_verification=block" not in sg
     vl = {c.name for c in candidates("vllm")}
     assert "max_num_active_seqs=64" in vl and "max_num_active_seqs=64" not in sg
@@ -137,6 +139,39 @@ def test_engine_spellings_and_values_an_engine_lacks():
 def test_speculation_launches_with_its_token_count():
     sg = {c.name: c for c in candidates("sglang")}
     assert sg["speculative_method=ngram"].with_args == {"num_speculative_tokens": 5}
+    mtp = sg["speculative_method=mtp"]
+    assert (mtp.flag, mtp.engine_value) == ("--speculative-algorithm", "EAGLE")
+    assert mtp.with_args == {"speculative_num_steps": 3, "speculative_eagle_topk": 1,
+                             "num_speculative_tokens": 4}
+    vl = {c.name: c for c in candidates("vllm")}
+    assert vl["speculative_method=mtp"].with_args == {"num_speculative_tokens": 1}
+
+
+def test_a_candidates_companions_have_flags_of_their_own():
+    # The search launches a companion by the flag on that concept's own candidates.
+    for engine in ENGINES:
+        cands = candidates(engine)
+        flags = {c.concept for c in cands}
+        for c in cands:
+            assert set(c.with_args or {}) <= flags, c.name
+
+
+def test_state_pool_rows_are_for_hybrid_models_on_sglang():
+    rows = {"state_memory_ratio=2.0", "state_cache_slots=320",
+            "state_cache_strategy=extra_buffer_lazy"}
+    assert rows <= _kept("sglang", _sglang_ctx(QWEN38_27B, 1, gpus=1))
+    assert not rows & _kept("sglang", _sglang_ctx(QWEN3_8B, 1, gpus=1))
+    assert not rows & {c.name for c in candidates("vllm")}
+    ctx = _sglang_ctx(QWEN3_8B, 1, gpus=1)
+    why = {c.name: applicable(c.spec(), ctx)[1] for c in candidates("sglang")}
+    assert "linear_layers" in why["state_memory_ratio=2.0"]
+
+
+def test_mtp_needs_the_checkpoints_own_head():
+    assert "speculative_method=mtp" in _kept("sglang", _sglang_ctx(QWEN38_27B, 1, gpus=1))
+    no_head = {**QWEN38_27B, "text_config": {**QWEN38_27B["text_config"],
+                                             "mtp_num_hidden_layers": 0}}
+    assert "speculative_method=mtp" not in _kept("sglang", _sglang_ctx(no_head, 1, gpus=1))
 
 
 def test_a_companion_setting_counts_toward_the_no_op_check():
@@ -154,6 +189,7 @@ def test_to_concept_reads_engine_spellings_back():
     assert to_concept("sglang", {"attention_backend": "fa3", "speculative_method": "NGRAM",
                                  "max_num_seqs": 256}) == {
         "attention_backend": "FLASH_ATTN", "speculative_method": "ngram", "max_num_seqs": 256}
+    assert to_concept("sglang", {"speculative_method": "EAGLE"}) == {"speculative_method": "mtp"}
     # SGLang's triton attention is both TRITON_ATTN and TRITON_MLA: can't tell.
     assert to_concept("sglang", {"attention_backend": "triton"}) == {"attention_backend": None}
 

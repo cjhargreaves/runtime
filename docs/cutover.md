@@ -54,23 +54,26 @@ python3 scripts/cutover_pass_demo.py \
   --out cutover_run_record.json
 ```
 
-To call the switches directly, start the proxy with a short admin socket path
-that fits the AF_UNIX limit.
+To call the switches directly, use a short Unix socket path inside a private
+directory owned by the account running the proxy. Use the same socket path for
+the proxy and both switches.
 
 ```bash
+ADMIN_DIR=$(mktemp -d /tmp/gitm-cutover.XXXXXX)
+ADMIN_SOCKET="$ADMIN_DIR/admin.sock"
 python3 -m gitm.cutover proxy \
   --upstream http://127.0.0.1:8001 \
   --port 8000 \
-  --admin-socket /tmp/gitm-cutover.sock
+  --admin-socket "$ADMIN_SOCKET"
 
 python3 -m gitm.cutover promote \
-  --admin-socket /tmp/gitm-cutover.sock \
+  --admin-socket "$ADMIN_SOCKET" \
   --canary-url http://127.0.0.1:8002 \
   --health-window node_health_window.json \
   --out cutover_run_record.json
 
 python3 -m gitm.cutover rollback \
-  --admin-socket /tmp/gitm-cutover.sock \
+  --admin-socket "$ADMIN_SOCKET" \
   --stable-url http://127.0.0.1:8001 \
   --reason 'failed_verdict:demo' \
   --health-window node_health_window.json \
@@ -83,3 +86,25 @@ The live demo confirms that a streaming completion stays in flight across each
 swap and ends with `[DONE]`. It also sends a fresh completion after each swap.
 The run record contains one `promoted` and one `rolled_back` event with
 `drained: true` and the ENG-81 summary result read before each switch.
+
+## Gain verification
+
+Call `gitm.cutover.verify.verify_gain` with a `measure_window` callback, an ENG-98
+traffic profile callback, and an explicit objective name and fractional threshold.
+Each measurement returns a `GainWindow` whose `value` is a higher-is-better score
+for that objective. The verifier measures the baseline, promotes the candidate,
+measures again, and keeps the candidate or restores the baseline according to
+the gain and traffic comparison. Incomparable traffic returns inconclusive and
+restores the baseline. Callers can supply a window combiner for an objective
+that supports extending the verify window.
+
+The run record holds both windows, the objective, threshold, verdict, restart
+count, and stall seconds. Confidence is null pending the ENG-207 rule.
+If rollback fails, the record also keeps the decision and the rollback error.
+The last cutover event determines the recorded traffic state.
+
+The CPU smoke run uses scripted measurements and simulated swaps.
+
+```bash
+python3 scripts/gain_verify_cases.py --out-dir /tmp/gain-verify
+```

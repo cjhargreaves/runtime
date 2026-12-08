@@ -7,6 +7,8 @@ unclassifiable kernels are unmodeled work and kept.
 
 from __future__ import annotations
 
+import pytest
+
 from gitm.optimizer.deviation import (
     classify_op,
     deviating_kernel_indices,
@@ -641,3 +643,17 @@ def test_spec_tokens_reaches_through_the_top_level_cli(tmp_path, capsys):
     p = _write_trace(tmp_path / "t.jsonl", [("fused_moe_kernel", 1000, 4)])
     assert cli_main(["deviate", str(p), "--no-graph", "--spec-tokens", "3", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["speculative_tokens"] == 3
+
+
+@pytest.mark.parametrize("name, op", [
+    ("_ZN4vllm3moe17single_group_topk6detail30single_group_topk_kernelIfEEvPKT_", "moe_router"),
+    ("triton_red_fused_fused_add_rms_norm_moe_forward_0", "rms_norm"),
+    ("_ZN16marlin_moe_wna166MarlinILl1125899906909960EE", "moe_routed"),
+    ("moe_smooth_per_token_scaled_quant_kernel", "act_quant"),
+])
+def test_moe_named_routing_and_norm_kernels_are_not_expert_gemms(name, op):
+    """Job 678 (K2.6, vLLM 0.31): the generic "moe" needle filed the routing
+    top-k and Inductor's add + RMSNorm fused into the MoE block as moe_routed."""
+    from gitm.optimizer.deviation import classify_op
+
+    assert classify_op(name) == op

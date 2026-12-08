@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -32,9 +33,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             self.reply("ok", "text/plain")
         elif self.path == "/get_server_info":
+            context = os.environ.get("FAKE_SGLANG_CONTEXT_LENGTH")
             self.reply({"version": "0.5.23", "max_running_requests": args.max_running_requests,
                         "chunked_prefill_size": args.chunked_prefill_size,
-                        "mem_fraction_static": args.mem_fraction_static})
+                        "mem_fraction_static": args.mem_fraction_static,
+                        "context_length": int(context) if context else None})
         elif self.path == "/get_model_info":
             self.reply({"model_path": args.model_path})
         elif self.path == "/metrics":
@@ -48,6 +51,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/flush_cache":
             self.reply("flushed", "text/plain")
         elif self.path == "/generate":
+            ids = request.get("input_ids")
+            if ids is not None and not all(isinstance(t, int) for prompt in ids for t in prompt):
+                self.send_error(400, "input_ids must be lists of token ids")
+                return
             received = time.time()
             self.reply([{"text": "", "meta_info": {
                 "completion_tokens": params["max_new_tokens"], "request_received_ts": received,

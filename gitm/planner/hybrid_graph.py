@@ -11,6 +11,7 @@ from gitm.planner.roofline import (
     BatchConfig,
     HardwareSpec,
     ShardingConfig,
+    collective,
     distinct_experts,
     kv_elem_bytes,
     roofline,
@@ -188,10 +189,12 @@ class HybridMoEModelSpec:
     #: All-reduces a tensor-parallel layer performs. The conventional transformer
     #: fires two (post-attention, post-FFN); this family has always priced *two
     #: reductions' worth of bytes* while emitting *one node* for them. Raising
-    #: this splits the bytes across that many nodes — the total is invariant, the
-    #: node count is not — so a trace with 96 NCCL kernels aligns to 96 predicted
-    #: nodes instead of billing half of them as unmodelled. Defaults to 1 (the
-    #: long-standing behaviour); raise it per checkpoint once a trace confirms.
+    #: this splits the bytes and the per-call latency across that many nodes —
+    #: the total time is invariant, the node count is not — so a trace with 96
+    #: NCCL kernels aligns to 96 predicted nodes instead of billing half of them
+    #: as unmodelled. 1 or 2: two reductions split evenly no other way. Defaults
+    #: to 1 (the long-standing behaviour); raise it per checkpoint once a trace
+    #: confirms.
     all_reduces_per_layer: int = 1
 
     # ── precision ────────────────────────────────────────────────────────────
@@ -220,6 +223,8 @@ class HybridMoEModelSpec:
             type(self.linear_conv_channels) is not int or self.linear_conv_channels <= 0
         ):
             raise ValueError('linear_conv_channels must be a positive integer')
+        if self.all_reduces_per_layer not in (1, 2):
+            raise ValueError('all_reduces_per_layer must be 1 or 2')
         if self.linear_conv_state_dtype is not None:
             _ = self.conv_state_element_bytes  # validate only the new opt-in field
 
@@ -925,27 +930,26 @@ def _emit_layer(
         _emit_moe(add, spec, positions=rows, sh=sh, aw=aw, ww=ww)
 
     if tp > 1:
-        # Priced against the interconnect, not HBM. Bandwidth-only, so optimistic
-        # at decode message sizes; a SKU with no interconnect figure leaves these
-        # at zero, which Graph.has_unpriced_collectives surfaces.
-        link = replace(hw, peak_mem_bw_bytes_per_s=hw.interconnect_bw_bytes_per_s)
+        # Priced by ``roofline.collective``.
         name = f"{prefix}tp_all_reduce"
         # A conventional TP layer fires two reductions (post-attention,
         # post-FFN). This family has always priced two reductions' *bytes* — the
         # leading 2.0 that used to sit in the expression below — while emitting
         # ONE node for them. Splitting the bytes across ``all_reduces_per_layer``
-        # nodes leaves the total invariant and makes the node count match the
-        # kernel count, so a trace with 96 NCCL kernels stops billing half of
-        # them as unmodelled work.
-        count = max(1, spec.all_reduces_per_layer)
-        per_node = (2.0 / count) * (2.0 * (tp - 1) / tp) * rows * spec.hidden * aw
+        # nodes makes the node count match the kernel count, so a trace with 96
+        # NCCL kernels stops billing half of them as unmodelled work. Each node
+        # pays alpha once per reduction it carries (``calls``), so the total
+        # time is invariant too, not only the bytes.
+        count = spec.all_reduces_per_layer
+        calls = 2 // count
+        per_node = calls * (2.0 * (tp - 1) / tp) * rows * spec.hidden * aw
         for _ in range(count):
             g.nodes.append(
                 PredictedNode(
                     name, layer,
-                    roofline(
-                        name, 0.0, per_node,
-                        link, spec.act_dtype, estimated=True,
+                    collective(
+                        name, per_node, hw, spec.act_dtype,
+                        kind="all_reduce", world=tp, calls=calls,
                     ),
                 )
             )

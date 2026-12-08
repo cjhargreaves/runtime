@@ -15,7 +15,13 @@ import pytest
 
 from gitm.kernels.library import load_library
 from gitm.kernels.spec import Applicability, InterventionSpec
-from gitm.optimizer.model_facts import ModelFacts, facts_from_config
+from gitm.optimizer.model_facts import (
+    LINEAR_LAYER_FIELDS,
+    LINEAR_LAYER_NAMES,
+    ModelFacts,
+    facts_from_config,
+    mla_on_sglang,
+)
 from gitm.optimizer.preconditions import GateContext, _unmet, applicable
 from gitm.planner.context import (
     _engine_launch,
@@ -61,6 +67,15 @@ QWEN3_8B = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
             "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 12288,
             "vocab_size": 151936, "sliding_window": None, "use_sliding_window": False,
             "torch_dtype": "bfloat16"}
+QWEN38_27B = {  # hybrid: 48 linear-attention and 16 full-attention layers; wrapped
+    "architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5",
+    "text_config": {
+        "model_type": "qwen3_5_text", "num_hidden_layers": 64, "hidden_size": 5120,
+        "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256,
+        "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4, "mtp_num_hidden_layers": 1, "dtype": "bfloat16",
+        "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 16}}
 QWEN3_32B = {**QWEN3_8B, "num_hidden_layers": 64, "hidden_size": 5120,
              "num_attention_heads": 64, "intermediate_size": 25600}
 
@@ -112,16 +127,29 @@ def _lib():
 
 def test_facts_read_from_the_real_configs():
     assert facts_from_config(KIMI_K26) == ModelFacts(
-        is_moe=True, is_mla=True, mixed_layers=False, num_kv_heads=64, mtp_layers=0,
+        is_moe=True, is_mla=True, mixed_layers=False, linear_layers=False,
+        num_kv_heads=64, mtp_layers=0,
         weight_format="int4")
     # The config alone can't say "not MLA": engines decide MLA from model-type
     # lists of their own. DeepSeek V4 also declares sliding-window layers.
     assert facts_from_config(DEEPSEEK_V4_FLASH) == ModelFacts(
-        is_moe=True, is_mla=None, mixed_layers=True, num_kv_heads=1, mtp_layers=1,
+        is_moe=True, is_mla=None, mixed_layers=True, linear_layers=False,
+        num_kv_heads=1, mtp_layers=1,
         weight_format="fp8")
     assert facts_from_config(QWEN3_8B) == ModelFacts(
-        is_moe=False, is_mla=None, mixed_layers=False, num_kv_heads=8, mtp_layers=None,
+        is_moe=False, is_mla=None, mixed_layers=False, linear_layers=False,
+        num_kv_heads=8, mtp_layers=None,
         weight_format="bf16")
+
+
+def test_a_hybrid_model_declares_its_linear_layers():
+    f = facts_from_config(QWEN38_27B)
+    assert f.linear_layers is True and f.mixed_layers is True
+    assert (f.is_moe, f.num_kv_heads, f.mtp_layers) == (False, 4, 1)
+    # Sparse and sliding-window layers are still softmax attention.
+    sparse = {**QWEN3_8B, "layer_types": ["deepseek_sparse_attention", "full_attention"]}
+    assert facts_from_config(sparse).linear_layers is False
+    assert facts_from_config(DEEPSEEK_V4_FLASH).linear_layers is False
 
 
 def test_attention_kinds_come_from_the_engine():
@@ -304,3 +332,26 @@ def test_the_budget_is_the_smallest_of_the_runs_gpus(monkeypatch):
     assert pc._query_nvml_memory() == 141e9
     monkeypatch.setattr(wl, "_nvml_memory_infos", lambda kwargs: [])
     assert pc._query_nvml_memory(8) is None
+
+
+def test_mla_on_sglang_is_sglangs_architecture_rule():
+    assert mla_on_sglang(QWEN3_8B) is False
+    assert mla_on_sglang(KIMI_K26) is True
+    # DeepSeek V4 is MLA to vLLM, MHA to SGLang 0.5.23.
+    assert mla_on_sglang(DEEPSEEK_V4_FLASH) is False
+    # Latent attention SGLang 0.5.23 doesn't list: a newer build may; can't tell.
+    assert mla_on_sglang({"architectures": ["NewLatentForCausalLM"], "kv_lora_rank": 512}) is None
+    # Pixtral is MLA only when its text model carries kv_lora_rank.
+    pixtral = {"architectures": ["PixtralForConditionalGeneration"]}
+    assert mla_on_sglang(pixtral) is False
+    assert mla_on_sglang({**pixtral, "text_config": {"kv_lora_rank": 512}}) is True
+    # DeepSeek VL2 keeps use_mla under language_config, which SGLang reads as its text config.
+    vl2 = {"architectures": ["DeepseekVL2ForCausalLM"]}
+    assert mla_on_sglang(vl2) is True
+    assert mla_on_sglang({**vl2, "language_config": {"use_mla": False}}) is False
+    assert mla_on_sglang({"unrelated": 1}) is None
+def test_the_linear_layer_markers_match_the_schedulers():
+    from gitm.scheduler import loop
+
+    assert LINEAR_LAYER_FIELDS == loop._LINEAR_LAYER_FIELDS
+    assert LINEAR_LAYER_NAMES == loop._LINEAR_LAYER_NAMES

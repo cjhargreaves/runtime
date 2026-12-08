@@ -483,6 +483,7 @@ def _emit_predicted_graph(target: discover.Target, out_dir: Path) -> None:
         "checkpoint_evidence": resolved.checkpoint_evidence,
         "total_pred_s": g.total_pred_s,
         "has_unpriced_collectives": g.has_unpriced_collectives,
+        "uncalibrated_collective_ops": list(g.uncalibrated_collective_ops),
         "has_fallback_peaks": g.has_fallback_peaks,
         "nodes": [
             {
@@ -513,6 +514,9 @@ def _emit_predicted_graph(target: discover.Target, out_dir: Path) -> None:
               + ", ".join(resolved.checkpoint_evidence["unverified"]))
     if g.has_unpriced_collectives:
         print("    - collectives are unpriced (SKU has no interconnect bandwidth in the catalogue)")
+    elif g.uncalibrated_collective_ops:
+        print("    - no measured alpha, so low at decode sizes: "
+              + ", ".join(g.uncalibrated_collective_ops))
     if g.has_fallback_peaks:
         print("    - priced against fallback peaks — the ceiling is low in a known direction")
 

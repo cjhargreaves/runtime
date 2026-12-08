@@ -2,15 +2,16 @@
 
 ## Processes and threads
 
-One process, three threads.
+One process, four threads.
 
 | Thread | Owns | Does |
 | -- | -- | -- |
 | main | signal flag, stats printing | starts the loop, sleeps in 100 ms steps, prints the periodic `stats` line, and on SIGINT or SIGTERM calls `stop()` |
 | scrape | HTTP client, GPU source, `WindowAggregator`, self-cost meter | one tick per `--tick-ms`: fetch, parse, GPU read, aggregate, enqueue |
-| writer | the Postgres connection, window ids, retry queue | takes batches off the queue and writes them; the only thread that touches the database |
+| writer | the Postgres connection, window ids, retry queue | takes batches off the queue and writes them; the only thread that writes rows |
+| lock | `HostLock` and its own Postgres connection | checks the host lock about once a second; if another collector took the host, sets the stop flag and exit code 1. It never writes rows |
 
-The scrape thread never waits on Postgres. Between the two threads is a bounded queue of **batches** (`--max-queue`, default 1024).
+The scrape thread never waits on Postgres. A slow lock check does not hold up the stats either, but a shutdown waits for it. Between the two threads is a bounded queue of **batches** (`--max-queue`, default 1024).
 
 ## Data path
 
@@ -28,13 +29,13 @@ Per tick the aggregator can emit: the closing batch of the window that just ende
 
 1. `default_connect_timeout()` sets `PGCONNECT_TIMEOUT=5` unless the environment already has one.
 2. Parse options. An error prints the message and the usage and exits 2; `--help` prints usage and exits 0.
-3. Connect once to the database. A failure prints the libpq error (and a note if the default connection string was used) and exits 1. This connection is closed at once; the writer makes its own.
+3. Connect once to the database. A failure prints the libpq error (and a note if the default connection string was used) and exits 1. This connection is kept as the lock connection: it takes the advisory lock for `--host` (retried for 3 s, since a killed predecessor's lock is freed a moment later). A refusal prints `another collector is already running for host "<label>"` and exits 1, before anything is probed or written. The writer makes its own connection.
 4. Find the engine (`attach`): fetch `--url`, or probe `localhost:8000` then `localhost:30000`; a URL is a hit when it answers HTTP 200 and its page names exactly one of `vllm` or `sglang` (`# HELP`/`# TYPE` lines count). Probe timeout is the larger of 4 ticks and 10 s. No engine found: prints one line per URL tried and exits 2. `--mode gpu-only` skips this step and step 5, and uses an empty alias table.
 5. Load the alias table: `--aliases`, else `data/vllm_aliases.json` or `data/sglang_aliases.json` beside the binary. A table whose `engine` differs from the detected engine exits 2; an unreadable or invalid table exits 1.
 5b. With `--engine-log`, load `data/<engine>_engine_log.json` (invalid: exit 1). Then load `data/signal_names.json` (absent: engine keys are stored, with a note); it exits 1 if invalid, or if an engine core key (or with `--engine-log` a log row key) has no entry.
 6. If `--gpu-source` is `fake` or `dcgm`, load the field table (`--gpu-fields`, else `data/dcgm_fields.json` beside the binary). For `dcgm`, connect to nv-hostengine, enumerate GPUs and set up the watch (see data-tables.md); a failure exits 1.
 7. Install SIGINT and SIGTERM handlers (they set a flag; nothing else).
-8. Probe the engine's version once and print what each endpoint said, then print the `mode ...` line and start both threads. `--mode loop` then prints one JSON line on stdout (`host_name`, `engine`, `metrics_url`). `--mode gpu-only` probes no version.
+8. Probe the engine's version once and print what each endpoint said, then print the `mode ...` line and start the scrape, writer and lock threads. `--mode loop` then prints one JSON line on stdout (`host_name`, `engine`, `metrics_url`). `--mode gpu-only` probes no version.
 
 Logging goes to stderr; there is no log file option (redirect it).
 
@@ -53,21 +54,21 @@ For each batch: retry any waiting closing batches first; then connect if there i
 
 ## Shutdown
 
-`stop()` signals the scrape thread, which takes one last scrape and GPU read (if the endpoint still answers) and enqueues the closing batch of the open window; then the writer drains the queue and retries waiting closing batches once. The process then prints `final` totals and exits 0.
+If the lock thread saw the host taken over, the process aborts instead (no closing batch, so it does not write under a label it no longer owns) and exits 1. While our own old session still holds the lock, the lock thread waits and ends it after 30 s (database-and-operations.md). Otherwise `stop()` signals the scrape thread, which takes one last scrape and GPU read (if the endpoint still answers) and enqueues the closing batch of the open window; then the writer drains the queue and retries waiting closing batches once. The lock thread is joined before the final stats, so a shutdown waits for a lock check still in progress. The process then prints `final` totals and exits 0.
 
 ## Exit codes
 
 | Code | When |
 | -- | -- |
 | 0 | `--help`, or a clean stop |
-| 1 | cannot connect to Postgres at startup; alias, field, engine-log or signal-names table unreadable or invalid; an engine key with no signal-names entry; a bad `--engine-config` at startup; DCGM initialisation failed |
+| 1 | cannot connect to Postgres at startup; another collector holds the lock for this host (at startup, or taken over later); alias, field, engine-log or signal-names table unreadable or invalid; an engine key with no signal-names entry; a bad `--engine-config` at startup; DCGM initialisation failed |
 | 2 | bad option or missing value; no engine metrics found; the alias table is for a different engine |
 
 ## Source map (`src/`)
 
 | File | Role |
 | -- | -- |
-| `main.cpp` | startup, signals, stats loop |
+| `main.cpp` | startup, signals, stats loop, lock thread |
 | `options.{h,cpp}` | flags, defaults, `usage()`, executable-relative paths, connect-timeout default |
 | `fetcher.{h,cpp}` | `HttpFetcher`: one reused libcurl handle, http/https only, no redirects, hard timeout, 32 MiB cap |
 | `prometheus_parser.{h,cpp}` | text exposition to `Sample`s (name, labels, value) |
@@ -80,5 +81,6 @@ For each batch: retry any waiting closing batches first; then connect if there i
 | `gpu_fields.{h,cpp}`, `gpu_rows.{h,cpp}`, `gpu_source.{h,cpp}` | DCGM field table, GPU readings to rows, the fake source |
 | `dcgm_gpu_source.{h,cpp}` | the DCGM C API source (built only with `-DGITM_WITH_DCGM=ON`) |
 | `scrape_loop.{h,cpp}` | the two threads, the queue, the writer logic |
-| `db.{h,cpp}` | thin libpq wrapper: open/close window, insert rows, stale sweep |
+| `host_lock.{h,cpp}` | `HostLock`: take and poll the per-host advisory lock; tell our old session from a takeover |
+| `db.{h,cpp}` | thin libpq wrapper: open/close window, insert rows, stale sweep, lock calls (`try_lock_host`, `lock_holder`, `terminate_backend`) |
 | `self_cost.{h,cpp}` | the collector's own CPU, memory, timing meter, totalled per window and stored on its row at close |

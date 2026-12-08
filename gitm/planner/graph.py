@@ -178,6 +178,11 @@ class Graph:
         )
 
     @property
+    def uncalibrated_collective_ops(self) -> tuple[str, ...]:
+        """Collective ops priced without a measured ``alpha``, so low at decode sizes."""
+        return tuple(sorted({n.op for n in self.nodes if not n.prediction.latency_calibrated}))
+
+    @property
     def has_fallback_peaks(self) -> bool:
         """True if any node was priced against a dtype it doesn't run in.
 

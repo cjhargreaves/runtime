@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import yaml
 
-from gitm.engines.interface import EngineTimeout, SleepableEngine
+from gitm.engines.interface import EngineLost, EngineTimeout, SleepableEngine
 from gitm.kernels.spec import InterventionSpec
 
 if TYPE_CHECKING:
@@ -127,11 +127,12 @@ def apply_intervention(
     # could not be taken must not end a run that has other candidates to try.
     try:
         snapshot = applicator.snapshot()
-    except EngineTimeout as exc:
-        # The baseline itself hung and was killed, so there is no engine left to
-        # measure the next candidate against: the run has lost its engine.
+    except EngineLost as exc:
+        # The baseline hung and was killed, or its server is gone, so there is no
+        # engine left to measure the next candidate against: the run has lost its engine.
+        reason = "baseline timed out" if isinstance(exc, EngineTimeout) else "the engine is gone"
         return ApplyResult(False, rolled_back=False, measured_delta=None,
-                           error=f"baseline timed out, nothing applied: {exc}",
+                           error=f"{reason}, nothing applied: {exc}",
                            restore_failed=True)
     except Exception as exc:
         return ApplyResult(False, rolled_back=False, measured_delta=None,

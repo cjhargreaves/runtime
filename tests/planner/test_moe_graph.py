@@ -1901,12 +1901,20 @@ def test_two_all_reduce_nodes_move_the_same_bytes_as_one_did(mimo):
 
     def coll(g):
         ns = [n for n in g.nodes if n.op == "tp_all_reduce"]
-        return len(ns), sum(n.prediction.bytes for n in ns)
+        return (len(ns), sum(n.prediction.bytes for n in ns),
+                sum(n.prediction.t_pred_s for n in ns))
 
-    n_two, bytes_two = coll(two)
-    n_one, bytes_one = coll(one)
+    n_two, bytes_two, t_two = coll(two)
+    n_one, bytes_one, t_one = coll(one)
     assert n_two == 2 * n_one == 96
     assert bytes_two == pytest.approx(bytes_one)
+    # Time too: each reduction pays its own alpha however the nodes are split.
+    assert t_two == pytest.approx(t_one)
+
+
+def test_all_reduces_per_layer_must_split_two_reductions_evenly(mimo):
+    with pytest.raises(ValueError, match="all_reduces_per_layer"):
+        replace(mimo, all_reduces_per_layer=3)
 
 
 def test_qwen_keeps_one_all_reduce_per_layer():
@@ -2048,7 +2056,8 @@ def test_v41_flash_plans_the_recipe_shape_on_b200():
         batch=BatchConfig(batch=32, kv_cache_len=8192),
         sharding=ShardingConfig(tp=2),
     )
-    assert family == "sparse_moe" and len(g.nodes) == 631
+    # Two tp_all_reduce nodes per layer.
+    assert family == "sparse_moe" and len(g.nodes) == 674
     assert not g.has_fallback_peaks and not g.has_unpriced_collectives
     routed = next(n for n in g.nodes if n.op == "moe_routed")
     assert routed.prediction.peak_dtype == "fp4" and routed.prediction.bound == "memory"

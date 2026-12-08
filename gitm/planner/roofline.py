@@ -17,7 +17,8 @@ its unit:
   (``peak_flops_*_per_s``, ``peak_mem_bw_bytes_per_s``).
 * **roofline bound** (a time): the least time one op can take, ``t_pred``: the
   op running at those peaks. The ``bound`` field is not this number; it names
-  which term set it ("compute", "memory" or "launch").
+  which term set it: "compute", "memory" (HBM), "launch", and for a collective
+  "link" (its bytes on the interconnect) or "latency" (its fixed cost).
 * **floor** (a time): a least time. An op's floor is its roofline bound; a
   step's floor is built from its ops' roofline bounds.
 * **ceiling** (a rate): the most a whole step, model or workload can do on the
@@ -33,7 +34,7 @@ surfaces as ``peak_is_fallback`` rather than as a confident wrong number.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 
@@ -259,6 +260,10 @@ class HardwareSpec:
     # iteration count multiplied by a wrong constant is still the right shape,
     # which is more than a pure roofline offers here.
     kernel_launch_overhead_s: float = 2.0e-6
+    #: Measured fixed cost of one collective (``alpha``), as ``(kind, world_size,
+    #: seconds)``. A kind and world size with no entry is uncalibrated; see
+    #: :func:`collective`.
+    collective_latency_s: tuple[tuple[str, int, float], ...] = ()
     eff_lo: float = 0.55
     eff_hi: float = 0.95
     #: Tensor-core generation, which decides what a quantised format *executes*
@@ -267,6 +272,13 @@ class HardwareSpec:
     arch: str = ""
     #: HBM capacity per GPU, for deployment fit. ``0.0`` means unknown.
     memory_bytes: float = 0.0
+
+    def collective_latency(self, kind: str, world: int) -> float | None:
+        """Measured ``alpha`` for a ``kind`` collective over ``world`` ranks, or ``None``."""
+        for k, size, seconds in self.collective_latency_s:
+            if k == kind and size == world:
+                return seconds
+        return None
 
 
 @dataclass(frozen=True)
@@ -822,7 +834,7 @@ class RooflinePrediction:
     t_compute_s: float
     t_memory_s: float
     t_pred_s: float
-    bound: str  # "compute" | "memory" | "launch"
+    bound: str  # "compute" | "memory" (HBM) | "launch" | "link" | "latency"
     # Which dtype the op runs in, and which peak was actually available to price
     # it. They differ only on a catalogue miss; see ``peak_is_fallback``.
     dtype: str = "fp16"
@@ -838,6 +850,9 @@ class RooflinePrediction:
     #: The dtype the MACs ran in once the stored ``dtype`` was resolved against
     #: the SKU (``bf16`` for Marlin NVFP4 on H200). Empty means "same as dtype".
     compute_dtype: str = ""
+    #: False when a collective was priced without a measured ``alpha``, so its
+    #: floor is its bytes or one launch, and too low at small messages.
+    latency_calibrated: bool = True
 
     @property
     def peak_is_fallback(self) -> bool:
@@ -1398,4 +1413,38 @@ def roofline(
         estimated=estimated,
         serial_launches=max(0, serial_launches),
         compute_dtype=compute_dtype,
+    )
+
+
+def collective(
+    op: str, bytes_moved: float, hw: HardwareSpec, dtype: str, *, kind: str, world: int,
+    calls: int = 1,
+) -> RooflinePrediction:
+    """Price one collective as ``alpha + bytes / interconnect bandwidth``.
+
+    ``bytes_moved`` is what one rank sends (ring-equivalent for an all-reduce);
+    ``alpha`` (:meth:`HardwareSpec.collective_latency`) includes the launch. The
+    bound is ``"link"`` or ``"latency"``, never ``"memory"``, which means HBM.
+    With no measured ``alpha`` the floor is ``max(bytes / bandwidth, launch)``
+    and ``latency_calibrated`` is False. With no interconnect bandwidth it is
+    zero, so :attr:`Graph.has_unpriced_collectives` still reports it.
+
+    ``calls`` is how many collectives the node stands for when one node carries
+    several calls' bytes: each call pays its own ``alpha`` (or launch), so
+    folding two reductions into one node costs the same as emitting two.
+    """
+    calls = max(1, calls)
+    priced = hw.interconnect_bw_bytes_per_s > 0
+    alpha = hw.collective_latency(kind, world)
+    link = replace(hw, peak_mem_bw_bytes_per_s=hw.interconnect_bw_bytes_per_s)
+    base = roofline(op, 0.0, bytes_moved, link, dtype, estimated=True,
+                    serial_launches=calls if priced and alpha is None else 0)
+    if base.bound == "launch":
+        return replace(base, latency_calibrated=False)
+    a = calls * alpha if priced and alpha is not None else 0.0
+    return replace(
+        base,
+        t_pred_s=base.t_pred_s + a,
+        bound="latency" if a > 0 and a >= base.t_memory_s else "link",
+        latency_calibrated=alpha is not None,
     )

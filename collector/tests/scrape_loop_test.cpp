@@ -1020,6 +1020,53 @@ TEST_CASE("with no engine the loop writes GPU-only windows, and a failed GPU rea
     probe.clean();
 }
 
+TEST_CASE("abort writes nothing more: no closing batch, no reconnects, and the open window is left open") {
+    dbtest::Probe probe;
+    if (!probe.ok()) SKIP("local Postgres not reachable");
+    probe.clean();
+    std::atomic<int> connects{0};
+    std::atomic<std::uint64_t> rows_at_abort{0};
+    {
+        const auto aliases = table();
+        auto c = config();
+        c.window = 10s;  // still the first window when aborted
+        ScrapeLoop loop(c, aliases, std::make_unique<GrowingEndpoint>(), [&connects] {
+            ++connects;
+            return std::make_unique<gitm::Database>(dbtest::conninfo());
+        });
+        loop.start();
+        std::this_thread::sleep_for(400ms);  // inside the first window
+        loop.abort();
+        rows_at_abort = loop.stats().rows_written.load();
+        const int connects_at_abort = connects;
+        std::this_thread::sleep_for(200ms);
+        REQUIRE(connects == connects_at_abort);
+        REQUIRE(loop.stats().rows_written == rows_at_abort);
+    }
+    const std::string host = "host_name='" + dbtest::kTestHost + "'";
+    // stop() would have closed it with its coverage; abort leaves it for the next start's sweep.
+    REQUIRE(probe.scalar("SELECT count(*) FROM windows WHERE " + host + " AND ticks_expected IS NULL") == "1");
+    probe.clean();
+}
+
+TEST_CASE("abort stops a writer that keeps failing from reconnecting") {
+    auto c = config();
+    c.tick = 10ms;
+    std::atomic<int> connects{0};
+    const auto aliases = table();
+    ScrapeLoop loop(c, aliases, std::make_unique<GrowingEndpoint>(), [&connects]() -> std::unique_ptr<gitm::Database> {
+        ++connects;
+        throw std::runtime_error("db down");
+    });
+    loop.start();
+    std::this_thread::sleep_for(200ms);
+    loop.abort();
+    const int at_abort = connects;
+    REQUIRE(at_abort > 0);
+    std::this_thread::sleep_for(200ms);
+    REQUIRE(connects == at_abort);
+}
+
 TEST_CASE("engine-log steps land in the window open when they were read, and their read cost is stored") {
     dbtest::Probe probe;
     if (!probe.ok()) SKIP("local Postgres not reachable");

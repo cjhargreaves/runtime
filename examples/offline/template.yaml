@@ -1,0 +1,71 @@
+# Template for `gitm offline run --config FILE`.
+#
+# Copy it, fill in the target and a workload, and run. Every field is listed here
+# with what it means; optional fields are commented out with their default. A
+# run writes the config back out as config.json with every default filled in.
+# Unknown keys are refused, so a typo fails the run instead of being ignored.
+#
+# Required: target, and one of telemetry or traffic.
+# Paths are relative to this file, not to where the command is run; ~ is expanded.
+
+# --- What the customer runs today (required) --------------------------------
+# The baseline: every candidate is measured against this setup.
+target:
+  engine: sglang             # sglang | vllm
+  version: 0.5.23            # the engine build; the search refuses another installed build
+  model: Qwen/Qwen3.8-27B    # Hugging Face model id
+  revision: 37561816e66b5b9153b1b64c10968c18c1e6f4a0  # checkpoint commit; pin it so the run can be matched later
+  # gpus: 1                  # GPUs the engine uses (tensor parallel size)
+  # chip: NVIDIA H200        # the GPU model, as the planner catalogue names it;
+  #                          # required with telemetry (a ceiling is matched on it)
+  # launch_args: {}          # settings that differ from the engine's defaults,
+  #                          # by the engine's own names, e.g. {max_num_seqs: 64};
+  #                          # model, revision and TP come from the fields above
+
+# --- Where the workload comes from (one of the two is required) -------------
+# The telemetry section names the collector store, the host the endpoint runs on,
+# and the window that describes the workload. The gap stage reads the collector's
+# windows on that host that lie wholly inside the window.
+# Rebuilding traffic from it is not built yet (ENG-236), so a run with only
+# telemetry reports the traffic stage as blocked.
+# telemetry:
+#   collector: postgresql://collector@gitmachine-1/collector
+#   node: gitmachine-2                # the host, as the collector names it
+#   window: 2026-11-21T10:00Z/PT1H    # ISO 8601 start/duration or start/end, with a time zone
+
+# The traffic section gives a trace to search on instead, and wins when both are given.
+# Format is <source>:<path>; sources are mooncake (jsonl) and burstgpt (csv).
+traffic:
+  trace: mooncake:~/traces/conversation_trace.jsonl
+
+# --- The ceiling the gap stage measures against (optional) ------------------
+# Planner ceiling manifests. One applies only to the same model, config, chip and
+# GPU count. With none that matches, the gap stage is blocked and says so.
+# gap:
+#   ceilings: []             # paths, e.g. [../../deploy/collector/calibration/<manifest>.json]
+#   ceiling_traffic:         # config.traffic, copied from the manifest; needed when it has one.
+#                            # The telemetry window must have served this same traffic
+
+# --- What a winner has to meet (optional) -----------------------------------
+# P99 limits in seconds, both or neither. Leave out and the run is judged
+# against the baseline's own P99s, measured by the replica stage.
+# slo:
+#   ttft_s: 2.0              # time to first token
+#   tpot_s: 0.050            # time per output token
+
+# --- What "better" means ----------------------------------------------------
+# objective: goodput         # requests per second that meet the SLO; the only option
+
+# --- How hard to search (optional) ------------------------------------------
+# search:
+#   budget: 24h              # wall-clock budget: 24h, 90m, 3600s, 1d
+#   skip_levers: []          # levers to leave out, by name or knob; globs allowed
+#   requests:                # requests from the trace per measurement; empty = workload default
+#   validation:              # A/B rounds before a candidate is kept; empty = loop default
+#   reps:                    # repeats per measurement; empty = loop default
+#   use_history: false       # rank from earlier runs on this GPU
+
+# --- Landing the winner (optional) ------------------------------------------
+# apply:
+#   restart_allowed: true    # false: the winner is handed to the customer's
+#                            # operator instead of restarted in

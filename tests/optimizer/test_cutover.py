@@ -573,6 +573,23 @@ def test_wait_url_healthy_against_stub(stub_upstreams):
         wait_url_healthy("http://127.0.0.1:1", timeout_s=0.5)
 
 
+def test_admin_socket_rejects_shared_parent(tmp_path: Path):
+    import asyncio
+
+    pytest.importorskip("uvicorn")
+    from gitm.cutover.proxy import serve
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    socket_path = shared / "admin.sock"
+    with pytest.raises(ValueError, match="admin socket directory must be owned"):
+        asyncio.run(serve(host="127.0.0.1", port=0, upstream="http://stable",
+                          admin_socket=socket_path))
+    assert not socket_path.exists()
+    assert shared.stat().st_mode & 0o777 == 0o755
+
+
 def test_pass_demo_held_request_drain(tmp_path: Path):
     """Stub pass harness holds a request across promote and rollback."""
     import os

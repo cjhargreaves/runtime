@@ -235,6 +235,13 @@ def _parser() -> argparse.ArgumentParser:
         epilog="Streams the trace, so a multi-GB capture is fine.",
     ))
 
+    gap = sub.add_parser(
+        "explain-gap",
+        help="Name the layer/op off its ceiling in a trace window, and the lever class "
+             "in library.yaml that explains it.",
+        add_help=False,
+    )
+    gap.add_argument("explain_gap_args", nargs=argparse.REMAINDER)
     from gitm.planner.calibrate_peaks import add_arguments as add_calibrate_peaks_arguments
 
     add_calibrate_peaks_arguments(sub.add_parser(
@@ -785,6 +792,18 @@ def main(argv: list[str] | None = None) -> int:
         from gitm.planner.inventory import main as inventory_main
 
         return inventory_main(argv[1:])
+
+    # Same for `explain-gap`: `gitm explain-gap --help` must reach its own parser.
+    if argv[:1] == ["explain-gap"]:
+        from gitm.optimizer.explain_gap import main as explain_gap_main
+
+        return explain_gap_main(argv[1:])
+
+    # `offline` owns its parser: the six MVP stages (ENG-73), gitm.offline.
+    if argv[:1] == ["offline"]:
+        from gitm.offline.cli import main as offline_main
+
+        return offline_main(argv[1:])
 
     args = _parser().parse_args(argv)
 

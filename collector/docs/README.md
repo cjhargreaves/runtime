@@ -2,7 +2,7 @@
 
 `gitm-collector` is a standalone, attach-only C++20 process. Once a second it reads a running vLLM or SGLang `/metrics` page and, optionally, DCGM GPU readings, groups what it reads into fixed-length **windows**, and writes the result to Postgres. It never starts, stops, signals or changes the engine, and it knows nothing about gitm, runs or trials.
 
-These pages describe the code on branch `collector_v2` (`runtime/collector/`). They state what the code does; where something is a known gap, it says so.
+These pages describe the code on `runtime/collector/`. They state what the code does; where something is a known gap, it says so.
 
 | Page | Read it to learn |
 | -- | -- |
@@ -30,8 +30,8 @@ gitm-collector --gpu-source dcgm --host <label>
 | Path | Contents |
 | -- | -- |
 | `src/` | the code (see architecture.md for a file-by-file map) |
-| `data/` | `vllm_aliases.json`, `sglang_aliases.json`, `signal_names.json`, `vllm_engine_log.json`, `sglang_engine_log.json`, `dcgm_fields.json`; shipped beside the binary |
-| `tests/` | Catch2 tests with real vLLM fixtures; database tests need a local Postgres |
+| `data/` | `vllm_aliases.json`, `sglang_aliases.json`, `dcgm_fields.json`; shipped beside the binary |
+| `tests/` | Catch2 tests with real vLLM and SGLang fixtures; database tests need a local Postgres |
 | `Dockerfile` | builds the DCGM-enabled binary and an image whose entrypoint is `gitm-collector` |
 | `CMakeLists.txt` | build; copies `data/` next to the binary; sets rpath `$ORIGIN/lib` on Linux |
 | `README.md` | short overview |

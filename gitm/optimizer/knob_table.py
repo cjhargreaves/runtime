@@ -47,10 +47,15 @@ class Candidate:
     parent: dict[str, Any] | None
     #: Other concepts launched with this value, which it can't run without.
     with_args: dict[str, Any] | None = None
+    #: ``with_args`` are part of the move, not settings the value needs: a layout change
+    #: (DP up with TP down) that keeps the GPU count. They go in the name and are gated
+    #: together with the value.
+    joint: bool = False
 
     @property
     def name(self) -> str:
-        return f"{self.concept}={self.value}"
+        moved = "".join(f"+{k}={v}" for k, v in (self.with_args or {}).items()) if self.joint else ""
+        return f"{self.concept}={self.value}{moved}"
 
     def spec(self) -> InterventionSpec:
         """The lever the model filter gates. Expected deltas are 0: the table has no prior.

@@ -97,6 +97,11 @@ public:
     // Closes the open window (one last scrape if the endpoint answers), drains the
     // queue to the database, and joins both threads.
     void stop();
+    // Stops without writing anything more: no final scrape, no closing batch, the queue and the batches waiting to
+    // be retried are dropped, and the writer neither reconnects nor sweeps. For a collector that lost its host lock:
+    // another one owns the host now, and flushing here would overlap its rows and shorten its open window. A write
+    // already under way finishes; the windows left open are closed by the next start's sweep.
+    void abort();
 
     const Stats& stats() const { return stats_; }
 
@@ -130,6 +135,7 @@ private:
     std::mutex stop_mu_;
     std::condition_variable stop_cv_;
     bool stop_ = false;
+    std::atomic<bool> aborted_{false};
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;

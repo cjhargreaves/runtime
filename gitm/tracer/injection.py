@@ -218,13 +218,19 @@ def arm_path() -> Path:
     return base.with_name(base.name + ".arm")
 
 
-def shard_paths() -> list[Path]:
-    """Every per-pid shard for this run, excluding the arm marker."""
-    base = _out_base()
+def shard_paths(base: str | os.PathLike | None = None) -> list[Path]:
+    """Every per-pid shard for this run, excluding the arm marker.
+
+    ``base`` is the ``$GITM_TRACE_OUT`` the shards were written under; without
+    it, this process's own. Passing one lets a reader find a finished capture's
+    shards, e.g. next to the ``trace.jsonl`` that was merged from them.
+    """
+    base = _out_base() if base is None else Path(base)
+    arm = base.with_name(base.name + ".arm")
     return sorted(
         p
         for p in base.parent.glob(base.name + ".*")
-        if p != arm_path() and p.suffix != ".arm"
+        if p != arm and p.suffix != ".arm"
     )
 
 

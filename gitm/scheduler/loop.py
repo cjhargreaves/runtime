@@ -1528,6 +1528,7 @@ def _run_loop(cfg: LoopConfig, degradations: DegradationLog,
             dtypes={k: getattr(m, attr, None) for k, attr in (
                 ("weight", "weight_dtype"), ("expert", "expert_dtype"), ("kv", "kv_dtype"))},
             has_unpriced_collectives=graph.has_unpriced_collectives,
+            uncalibrated_collective_ops=list(graph.uncalibrated_collective_ops),
         )
     # What the graph was built from, beside what it is: a residual is only as
     # good as the model, hardware and batch it was predicted for.
