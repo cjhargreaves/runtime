@@ -304,6 +304,7 @@ class SGLangKind:
     decode_timeout_s: float | None = None
     log_dir: Path = Path(".")
     state_slots_per_request: int | None = None
+    state_baseline_slots: int | None = None
     name: str = "sglang"
     metric_keys: Mapping[str, str] = field(default_factory=lambda: dict(SGLANG_METRIC_KEYS))
     #: The deployment's own lever values, by knob name: the baseline every candidate
@@ -338,7 +339,10 @@ class SGLangKind:
     def state_cache_slots(self, config: Mapping[str, Any]) -> int | None:
         if "max_num_seqs" not in config or not self.state_slots_per_request:
             return None
-        return int(config["max_num_seqs"]) * self.state_slots_per_request
+        slots = int(config["max_num_seqs"]) * self.state_slots_per_request
+        if self.state_baseline_slots is not None and slots <= self.state_baseline_slots:
+            return None
+        return slots
 
     def state_cache_refusal(self, engine: Engine, knobs: Mapping[str, Any]) -> str | None:
         slots = self.state_cache_slots(knobs)
@@ -401,19 +405,38 @@ class SGLangKind:
         engine = SGLangEngine(process=process, base_url=base_url, config=dict(config),
                               revision=self.revision, traced=traced,
                               decode_timeout_s=self.decode_timeout_s)
+        resize = False
         try:
             wait_healthy(base_url, process, self.ready_timeout_s, log_path)
             engine.version = str(_get_json(f"{base_url}/get_server_info").get("version", ""))
             engine.state_cache = state_cache_from_log(log_path.read_text(errors="replace"))
-            if engine.state_cache and engine.state_cache.slots_per_request:
-                self.state_slots_per_request = engine.state_cache.slots_per_request
-                cap = engine.state_cache.running_cap
-                if cap and engine.config.get("max_num_seqs", 0) > cap:
-                    engine.config["max_num_seqs"] = cap
+            resize = self.learn_state_cache(engine)
         except Exception as error:
             engine.stop()
             raise LaunchError(f"SGLang did not start: {error}") from error
         except BaseException:
             engine.stop()
             raise
+        if resize:
+            engine.stop()
+            return self.launch(config, traced=traced, labels=labels)
         return engine
+
+    def learn_state_cache(self, engine: SGLangEngine) -> bool:
+        state = engine.state_cache
+        if state is None:
+            return False
+        baseline = self.state_baseline_slots is None
+        if baseline:
+            self.state_baseline_slots = state.slots
+        if not state.slots_per_request:
+            return False
+        unsized = self.state_slots_per_request is None
+        self.state_slots_per_request = state.slots_per_request
+        asked = engine.config.get("max_num_seqs", 0)
+        if not state.running_cap or asked <= state.running_cap:
+            return False
+        if unsized and not baseline and self.state_cache_refusal(engine, {"max_num_seqs": asked}) is None:
+            return True
+        engine.config["max_num_seqs"] = state.running_cap
+        return False
